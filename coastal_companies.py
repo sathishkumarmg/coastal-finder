@@ -253,6 +253,20 @@ def join_address(a):
     return str(a or "").strip()
 
 
+def infyner_message(j):
+    """The error code and message from an Infyner error response, as text."""
+    if not isinstance(j, dict):
+        return str(j)[:160]
+    parts = []
+    for src in (j.get("error"), j):
+        if isinstance(src, str):
+            parts.append(src)
+        elif isinstance(src, dict):
+            parts += [str(src[k]) for k in ("code", "message", "detail")
+                      if src.get(k)]
+    return ": ".join(dict.fromkeys(parts))[:160]
+
+
 def infyner_lookup(cin, name):
     headers = {"Authorization": f"Bearer {infyner_key()}",
                "Accept": "application/json"}
@@ -273,17 +287,20 @@ def infyner_lookup(cin, name):
         if isinstance(j, dict) and j.get("success") and data:
             addr = join_address(data.get("registered_address") or data.get("address"))
             return addr, url, "ok" if addr else "found, no address"
-        # Error responses only from here (company names contain "LIMITED",
-        # so these word checks must not run on successful responses)
-        text = json.dumps(j).lower()
-        if r.status_code in (401, 403) or "unauthorized" in text:
-            return "", url, "stop: API key rejected"
-        if r.status_code in (402, 429) or "rate_limit" in text or "limit" in text \
-                or "insufficient" in text or "quota" in text:
-            return "", url, "stop: daily limit or credits used up"
-        if "not_found" in text or r.status_code == 404:
+        # Error responses only from here
+        msg = infyner_message(j)
+        low = msg.lower()
+        detail = f"(Infyner said: HTTP {r.status_code}{' - ' + msg if msg else ''})"
+        if r.status_code == 404 or "not_found" in low or "not found" in low:
             return "", url, "not found in Infyner"
-        last = f"HTTP {r.status_code}: {text[:80]}"
+        if r.status_code == 402 or "insufficient" in low or "credit" in low:
+            return "", url, f"stop: Infyner needs credits {detail}"
+        if r.status_code == 429 or re.search(
+                r"rate.?limit|daily.?limit|limit.?(reached|exceeded)|quota", low):
+            return "", url, f"stop: daily limit reached {detail}"
+        if r.status_code in (401, 403) or "unauthorized" in low:
+            return "", url, f"stop: Infyner refused the API key {detail}"
+        last = f"HTTP {r.status_code}: {msg[:80]}"
     return "", url, last
 
 
