@@ -10,7 +10,7 @@ How it works
      -> "KA" = Karnataka). So we drop every non-Karnataka company instantly,
      with no internet lookups. That cuts the list from thousands to ~1,000.
   2. For each Karnataka company we look up the registered address on Zaubacorp.
-  3. The address is matched against district / taluk / town names and PIN codes.
+  3. The PIN code decides the district; town names are used if there is no PIN.
   4. Results are saved to Excel. Lookups are cached, so if the run stops halfway
      you can simply run it again and it continues where it left off.
 
@@ -77,33 +77,88 @@ UK_PINS = {
     "581355", "581356", "581357", "581358", "581359", "581360", "581361",
     "581362", "581363", "581365", "581384", "581396", "581400", "581401",
     "581402", "581403", "581186", "581187",
+    "581121", "581129", "581411", "581412", "581421", "581423", "581440",
+    "581450", "581453",
 }
+# 574 is shared: these PINs are in Udupi, the rest are in Dakshina Kannada
+UDUPI_574_PINS = {str(p) for p in range(574101, 574130)} | {"574244"}
+# 574 PINs that cover parts of both districts
+SHARED_574_PINS = {"574107", "574109"}
+# Full district names: trusted enough to flag a row even if the PIN disagrees
+STRONG_NAMES = {
+    "dakshina kannada": "Dakshina Kannada",
+    "uttara kannada": "Uttara Kannada",
+    "north kanara": "Uttara Kannada",
+    "udupi district": "Udupi",
+    "udupi dist": "Udupi",
+}
+# Places outside the coast. If one appears in an address that has no PIN code,
+# a coastal town name alone is not enough (e.g. "Siddapura, Bengaluru").
+OTHER_PLACES = (
+    "bangalore", "bengaluru", "mysore", "mysuru", "hubli", "hubballi",
+    "dharwad", "belgaum", "belagavi", "hassan", "shimoga", "shivamogga",
+    "chikmagalur", "chikkamagaluru", "kodagu", "coorg", "madikeri", "mandya",
+    "tumkur", "tumakuru", "kolar", "chikkaballapur", "chikkaballapura",
+    "ramanagara", "chamarajanagar", "chamarajanagara", "davanagere",
+    "davangere", "chitradurga", "haveri", "gadag", "bellary", "ballari",
+    "vijayanagara", "koppal", "raichur", "yadgir", "gulbarga", "kalaburagi",
+    "bidar", "bijapur", "vijayapura", "bagalkot", "bagalkote",
+)
 
 CIN_RE = re.compile(r"^[LU]\d{5}([A-Z]{2})\d{4}[A-Z]{3}\d{6}$")
 LLPIN_RE = re.compile(r"^[A-Z]{3}-\d{4}$")
 PIN_RE = re.compile(r"\b(5\d{2})\s?(\d{3})\b")
 
 
+def _has(word, text):
+    return re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", text)
+
+
+def _district_by_name(text, only=None):
+    for district, words in DISTRICT_KEYWORDS.items():
+        if only and district not in only:
+            continue
+        if any(_has(w, text) for w in words):
+            return district
+    return None
+
+
 def classify(address: str):
-    """Return (district, pincode) or (None, pincode) if not coastal."""
+    """Return (district, pincode) or (None, pincode) if not coastal.
+
+    The PIN code decides when there is one; town names are used only when the
+    PIN is missing or covers two districts. Doubtful rows end in "(check)"."""
     if not address:
         return None, ""
     text = " " + address.lower() + " "
     pins = ["".join(m) for m in PIN_RE.findall(address)]
     pin = pins[-1] if pins else ""
 
-    for district, words in DISTRICT_KEYWORDS.items():
-        for w in words:
-            if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", text):
-                return district, pin
-    if pin in UK_PINS:
-        return "Uttara Kannada", pin
-    if pin.startswith(COASTAL_PIN_PREFIXES):
-        # 576xxx is almost entirely Udupi; 575xxx is Mangaluru
-        if pin.startswith("576"):
+    if pin:
+        if pin in UK_PINS:
+            return "Uttara Kannada", pin
+        if pin in SHARED_574_PINS:
+            named = _district_by_name(text, ("Dakshina Kannada", "Udupi"))
+            return named or "Dakshina Kannada / Udupi (check)", pin
+        if pin.startswith("576") or pin in UDUPI_574_PINS:
             return "Udupi", pin
-        return "Dakshina Kannada / Udupi (check)", pin
-    return None, pin
+        if pin.startswith(COASTAL_PIN_PREFIXES):
+            return "Dakshina Kannada", pin
+        # PIN is outside the coast. Keep the row for a manual look only if the
+        # address spells out a coastal district (the PIN may be a typo).
+        for name, district in STRONG_NAMES.items():
+            if _has(name, text):
+                return f"{district} (check)", pin
+        return None, pin
+
+    # No PIN code: fall back to names
+    for name, district in STRONG_NAMES.items():
+        if _has(name, text):
+            return district, pin
+    district = _district_by_name(text)
+    if district and any(_has(w, text) for w in OTHER_PLACES):
+        return f"{district} (check)", pin
+    return district, pin
 
 
 # --------------------------------------------------------------------------
