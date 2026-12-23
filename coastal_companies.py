@@ -34,6 +34,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 
 import pandas as pd
@@ -308,6 +309,36 @@ def infyner_lookup(cin, name):
 # Address lookup (Apify "India Company Data") - used when a token is set
 # --------------------------------------------------------------------------
 APIFY_URL = "https://data-daemon--india-company-data.apify.actor/company/"
+APIFY_LIMITS_URL = "https://api.apify.com/v2/users/me/limits"
+APIFY_PRICE = 0.003     # US dollars per company found
+APIFY_WORKERS = 3       # lookups at the same time
+APIFY_GAP = 1.2         # seconds between requests: 50 a minute (limit is 60)
+_gap_lock = threading.Lock()
+_next_request = 0.0
+
+
+def _wait_for_turn():
+    """Keep all lookups together under Apify's requests-per-minute limit."""
+    global _next_request
+    with _gap_lock:
+        now = time.monotonic()
+        start = max(now, _next_request)
+        _next_request = start + APIFY_GAP
+    if start > now:
+        time.sleep(start - now)
+
+
+def apify_credit():
+    """(US dollars left this month, date the credit renews) or None."""
+    try:
+        r = requests.get(APIFY_LIMITS_URL, timeout=15,
+                         headers={"Authorization": f"Bearer {apify_token()}"})
+        d = r.json()["data"]
+        left = (float(d["limits"]["maxMonthlyUsageUsd"])
+                - float(d["current"]["monthlyUsageUsd"]))
+        return max(0.0, left), str(d["monthlyUsageCycle"]["endAt"])[:10]
+    except Exception:
+        return None
 
 
 def apify_token():
@@ -321,6 +352,7 @@ def apify_lookup(cin, name):
                "Accept": "application/json"}
     last = ""
     for attempt in range(3):
+        _wait_for_turn()
         try:
             r = requests.get(url, headers=headers, timeout=60,
                              params={"directors": "false"})
