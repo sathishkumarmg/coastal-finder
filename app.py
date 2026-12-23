@@ -54,6 +54,7 @@ def on_start():
 
 
 def on_resume():
+    en.clear_limit()  # a paused job can always be tried again
     ss.action, ss.running = "resume", True
 
 
@@ -68,7 +69,7 @@ def countdown(until):
     if left.total_seconds() <= 0:
         st.rerun()  # limit has reset: redraw the page so Resume turns on
     st.warning(
-        f"Today's free lookups are used up. You can resume in "
+        f"The lookup service reported a limit. It should reset in "
         f"**{fmt_left(left)}** (at {until.strftime('%I:%M %p, %d %b')} IST).")
 
 
@@ -109,15 +110,16 @@ if job:
             st.success("All companies checked. Download the final Excel below.")
         elif limit:
             countdown(limit)
+            if job.get("stopped"):
+                st.caption(f"Reason: {job['stopped']}")
         elif job.get("stopped"):
             st.info(f"Paused: {job['stopped']}. Press Resume to continue.")
 
         b1, b2 = st.columns(2)
         if left:
-            b1.button("▶ Resume", type="primary", on_click=on_resume,
-                      disabled=running or bool(limit),
-                      help="Available when today's free lookups reset"
-                      if limit else None)
+            b1.button("▶ Try again now" if limit else "▶ Resume",
+                      type="primary", on_click=on_resume,
+                      disabled=running)
         b2.download_button(
             "⬇ Download Excel" if left == 0 else "⬇ Download results so far",
             data=en.job_excel(job),
@@ -206,7 +208,7 @@ if ss.action:
                                     "Download the Excel below.")
                     elif en.limit_until():
                         ss.flash = ("info", f"Paused for today: {len(job['pending']):,} "
-                                    "CINs left. Resume when the timer ends.")
+                                    "CINs left. Resume when the timer ends, or try again now.")
                     else:
                         ss.flash = ("warning", f"Paused: {job['stopped']}.")
             except Exception as e:
