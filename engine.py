@@ -4,12 +4,15 @@ import io
 import json
 import os
 import random
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
 import coastal_companies as cc
+import notifier
 from coastal_companies import CIN_RE, LLPIN_RE, classify, find_col, load_rows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +21,8 @@ os.makedirs(DATA_DIR, exist_ok=True)
 CACHE_PATH = os.path.join(DATA_DIR, "lookup_cache.json")
 JOB_PATH = os.path.join(DATA_DIR, "current_job.json")
 LIMIT_PATH = os.path.join(DATA_DIR, "limit.json")
+STATUS_PATH = os.path.join(DATA_DIR, "run_status.json")
+BACKUP_EVERY = 250      # email a backup after this many companies
 IST = timezone(timedelta(hours=5, minutes=30))
 
 ADDED_COLS = ["Registered Address", "PIN Code", "District", "Lookup URL",
@@ -26,6 +31,7 @@ SUM_TOTAL = "Rows in MCA file"
 SUM_KA = "Karnataka rows to check"
 SUM_CHECKED = "Checked"
 SUM_COASTAL = "Coastal companies found"
+SUM_REJECTED = "Not coastal"
 SUM_REVIEW = "Needs manual check (no address found)"
 SUM_PENDING = "Not checked yet (upload this file to continue)"
 
@@ -199,87 +205,282 @@ def create_job(data: bytes, file_name: str, include_llps=False):
                     pending.append([cid, name, "", rec])
         coastal = _sheet_records(sheets, "Coastal Karnataka")
         review = _sheet_records(sheets, "Needs Manual Check")
+        rejected = _sheet_records(sheets, "Not Coastal")
         to_check = summary.get(SUM_KA, 0) or (len(pending) + len(coastal) + len(review))
         job = {"id": jid, "file_name": file_name, "total": summary.get(SUM_TOTAL, 0),
                "to_check": to_check, "checked": to_check - len(pending),
                "pending": pending, "coastal": coastal, "review": review,
+               "rejected": rejected,
                "stopped": "", "from_result": True}
     else:
         items, total = select_rows(io.BytesIO(data), include_llps)
         job = {"id": jid, "file_name": file_name, "total": total,
                "to_check": len(items), "checked": 0, "pending": items,
-               "coastal": [], "review": [], "stopped": "", "from_result": False}
+               "coastal": [], "review": [], "rejected": [], "stopped": "", "from_result": False}
     save_job(job)
     return job
 
 
 # ---------------------------------------------------------------- running
-def run_job(job, progress=None):
-    """Check pending companies until done or stopped. Saves progress as it goes."""
-    use_api = bool(cc.apify_token() or cc.infyner_key())
-    # Apify allows 60 requests a minute
-    delay = 1.0 if cc.apify_token() else 0.3 if use_api else 2.5
-    tries, failed_in_a_row = {}, 0
+_start_lock = threading.Lock()
+_pause = threading.Event()
+
+
+def _finish_company(job, item, address, url, status):
+    """Put a checked company on the right list and take it off the queue."""
+    cid, name, _, rec = item
+    district, pin = classify(address)
+    out = dict(rec)
+    out.update({"Registered Address": address, "PIN Code": pin,
+                "District": district or "", "Lookup URL": url,
+                "Lookup Status": status})
+    if district:
+        job["coastal"].append(out)
+    elif not address:
+        job["review"].append(out)
+    else:
+        job.setdefault("rejected", []).append(out)
+    for i, other in enumerate(job["pending"]):
+        if other is item:
+            del job["pending"][i]
+            break
+    job["checked"] += 1
+
+
+def _lookup_one(cid, name):
+    """Runs in a worker thread. Must not touch the job."""
+    try:
+        result = cc.lookup(cid, name)
+    except Exception as e:
+        result = ("", "", f"error: {e.__class__.__name__}")
+    if not cc.apify_token():  # Apify has its own speed limit
+        time.sleep(0.3 if cc.infyner_key() else 2.5 + random.uniform(0, 1.5))
+    return result
+
+
+def run_job(job, tick=None, backup=None, should_pause=lambda: False):
+    """Check pending companies until done or stopped. Saves progress as it goes.
+    Only this thread changes the job; worker threads just do lookups."""
+    workers = cc.APIFY_WORKERS if cc.apify_token() else 1
     cache = load_cache()
     job["stopped"] = ""
-    while job["pending"]:
-        cid, name, file_addr, rec = job["pending"][0]
-        looked_up = False
-        if file_addr:
-            address, url, status = file_addr, "", "from file"
-        elif cid in cache and cache[cid].get("status") == "ok":
-            c = cache[cid]
-            address, url, status = c["address"], c["url"], "ok"
-        else:
-            address, url, status = cc.lookup(cid, name)
-            looked_up = True
-            if status.startswith("stop:"):
-                job["stopped"] = status[6:]
-                if status.startswith("stop: daily limit"):
-                    set_limit()
-                break
-            if status.startswith("blocked"):
-                job["stopped"] = "the lookup site is blocking requests"
-                break
-            if status.startswith("retry:"):
-                # Temporary problem: try this company again later, and pause
-                # if several different companies fail one after another
-                tries[cid] = tries.get(cid, 0) + 1
-                failed_in_a_row += 1
-                if tries[cid] < 3:
-                    job["pending"].append(job["pending"].pop(0))
-                    if failed_in_a_row >= 5:
-                        job["stopped"] = status[7:] + ". Try again in a few minutes"
+    tries, failed_in_a_row = {}, 0
+    in_flight = {}          # future -> item
+    last_saved = last_backup = job["checked"]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            if should_pause() and not job["stopped"]:
+                job["stopped"] = "you pressed Pause"
+
+            # Hand out work, unless we are stopping
+            if not job["stopped"] and len(in_flight) < workers:
+                busy = {id(it) for it in in_flight.values()}
+                for item in list(job["pending"]):
+                    if len(in_flight) >= workers:
                         break
+                    if id(item) in busy:
+                        continue
+                    cid, name, file_addr, _ = item
+                    saved = cache.get(cid, {})
+                    if file_addr:
+                        _finish_company(job, item, file_addr, "", "from file")
+                    elif saved.get("status") == "ok":
+                        _finish_company(job, item, saved["address"], saved["url"], "ok")
+                    else:
+                        in_flight[pool.submit(_lookup_one, cid, name)] = item
+
+            if not in_flight:
+                if job["stopped"] or not job["pending"]:
+                    break
+                continue
+
+            # Collect finished lookups
+            done, _ = wait(in_flight, timeout=1, return_when=FIRST_COMPLETED)
+            for fut in done:
+                item = in_flight.pop(fut)
+                cid = item[0]
+                address, url, status = fut.result()
+                if status.startswith("stop:"):
+                    job["stopped"] = status[6:]
+                    if status.startswith("stop: daily limit"):
+                        set_limit()
                     continue
-                status = "lookup failed 3 times"
-            else:
-                failed_in_a_row = 0
-            cache[cid] = {"address": address, "url": url, "status": status}
+                if status.startswith("blocked"):
+                    job["stopped"] = "the lookup site is blocking requests"
+                    continue
+                if status.startswith("retry:"):
+                    # Temporary problem: try this company again later, and pause
+                    # if several lookups fail one after another
+                    tries[cid] = tries.get(cid, 0) + 1
+                    failed_in_a_row += 1
+                    if tries[cid] < 3:
+                        job["pending"] = ([p for p in job["pending"] if p is not item]
+                                          + [item])
+                        if failed_in_a_row >= 5 and not job["stopped"]:
+                            job["stopped"] = (status[7:]
+                                              + ". Try again in a few minutes")
+                        continue
+                    status = "lookup failed 3 times"
+                else:
+                    failed_in_a_row = 0
+                cache[cid] = {"address": address, "url": url, "status": status}
+                _finish_company(job, item, address, url, status)
 
-        district, pin = classify(address)
-        out = dict(rec)
-        out.update({"Registered Address": address, "PIN Code": pin,
-                    "District": district or "", "Lookup URL": url,
-                    "Lookup Status": status})
-        if district:
-            job["coastal"].append(out)
-        elif not address:
-            job["review"].append(out)
-        job["pending"].pop(0)
-        job["checked"] += 1
-
-        if job["checked"] % 10 == 0:
-            save_job(job)
-            save_cache(cache)
-        if progress:
-            progress(job)
-        if looked_up:
-            time.sleep(delay + (0 if use_api else random.uniform(0, 1.5)))
+            if job["checked"] - last_saved >= 10:
+                last_saved = job["checked"]
+                save_job(job)
+                save_cache(cache)
+            if backup and job["pending"] and not job["stopped"] \
+                    and job["checked"] - last_backup >= BACKUP_EVERY:
+                last_backup = job["checked"]
+                backup(job)
+            if tick:
+                tick(job)
 
     save_job(job)
     save_cache(cache)
     return job
+
+
+# ---------------------------------------------------------------- background run
+def run_status():
+    return _read_json(STATUS_PATH, {})
+
+
+def is_running(status=None):
+    """True while a run is alive in this server, even one started before a
+    code update (its heartbeat keeps the status file fresh)."""
+    s = run_status() if status is None else status
+    return (bool(s.get("running")) and s.get("pid") == os.getpid()
+            and time.time() - s.get("heartbeat", 0) < 90)
+
+
+def was_interrupted():
+    s = run_status()
+    return bool(s.get("running")) and not is_running(s)
+
+
+def request_pause():
+    _pause.set()
+    # Also reaches a run that was started before a code update
+    try:
+        with open(STATUS_PATH + ".pause", "w") as f:
+            f.write("1")
+    except OSError:
+        pass
+
+
+def _pause_requested():
+    return _pause.is_set() or os.path.exists(STATUS_PATH + ".pause")
+
+
+def _clear_pause():
+    _pause.clear()
+    try:
+        os.remove(STATUS_PATH + ".pause")
+    except OSError:
+        pass
+
+
+def start_background(job):
+    """Run the job on the server. Returns False if a run is already going."""
+    with _start_lock:
+        if is_running():
+            return False
+        _clear_pause()
+        status = {"running": True, "pid": os.getpid(), "heartbeat": time.time(),
+                  "started": time.time(), "started_checked": job["checked"],
+                  "checked": job["checked"], "to_check": job["to_check"],
+                  "coastal": len(job["coastal"]), "left": len(job["pending"]),
+                  "file_name": job["file_name"], "email": "", "email_error": ""}
+        _write_json(STATUS_PATH, status)
+        threading.Thread(target=_background, args=(job, status),
+                         daemon=True).start()
+        return True
+
+
+def _background(job, status):
+    last_write = [0.0]
+
+    def write(force=False):
+        now = time.time()
+        if force or now - last_write[0] >= 1:
+            last_write[0] = now
+            status.update(heartbeat=now, checked=job["checked"],
+                          coastal=len(job["coastal"]), left=len(job["pending"]))
+            try:
+                _write_json(STATUS_PATH, status)
+            except OSError:
+                pass
+
+    def email(kind):
+        """An email problem must never stop the run."""
+        if not notifier.is_configured():
+            return
+        write(force=True)
+        try:
+            notifier.send_results(kind, job, job_excel(job))
+            now = datetime.now(IST).strftime("%I:%M %p")
+            status.update(email=f"{kind} email sent at {now}", email_error="")
+        except Exception as e:
+            status["email_error"] = notifier.explain(e)
+        write(force=True)
+
+    try:
+        run_job(job, tick=lambda j: write(), backup=lambda j: email("Backup"),
+                should_pause=_pause_requested)
+        if not job["pending"]:
+            email("Finished")
+        elif not _pause_requested():
+            email("Paused")
+    except Exception as e:
+        job["stopped"] = f"something went wrong ({e.__class__.__name__}: {e})"
+        try:
+            save_job(job)
+        except Exception:
+            pass
+        email("Paused")
+    finally:
+        status["running"] = False
+        write(force=True)
+        _clear_pause()
+
+
+def time_left(status):
+    """(minutes left, finish time) from this run's speed, or None."""
+    done = status.get("checked", 0) - status.get("started_checked", 0)
+    if done < 5 or not status.get("left"):
+        return None
+    secs = (time.time() - status["started"]) / done * status["left"]
+    return max(1, round(secs / 60)), datetime.now(IST) + timedelta(seconds=secs)
+
+
+def retry_failed(job):
+    """Put companies without an address back in the queue. Returns how many."""
+    again = []
+    for row in job["review"]:
+        rec = {k: v for k, v in row.items() if k not in ADDED_COLS}
+        id_key = next((k for k in rec if "cin" in k.lower() or "llpin" in k.lower()),
+                      next(iter(rec), None))
+        name_key = next((k for k in rec if "name" in k.lower()), None)
+        cid = str(rec.get(id_key) or "").strip().upper()
+        if cid:
+            again.append([cid, str(rec.get(name_key) or ""), "", rec])
+    if again:
+        job["review"] = []
+        job["pending"] += again
+        job["checked"] -= len(again)
+        job["stopped"] = ""
+        save_job(job)
+    return len(again)
+
+
+def lookups_needed(job):
+    """Pending companies that still need a paid lookup."""
+    cache = load_cache()
+    return sum(1 for cid, _, addr, _ in job["pending"]
+               if not addr and cache.get(cid, {}).get("status") != "ok")
 
 
 # ---------------------------------------------------------------- output
@@ -294,6 +495,7 @@ def job_excel(job) -> bytes:
         pd.DataFrame(job["coastal"] or [{"Registered Address": None}]).iloc[
             : len(job["coastal"])].to_excel(xw, sheet_name="Coastal Karnataka", index=False)
         pd.DataFrame(job["review"]).to_excel(xw, sheet_name="Needs Manual Check", index=False)
+        pd.DataFrame(job.get("rejected", [])).to_excel(xw, sheet_name="Not Coastal", index=False)
         if pending:
             pd.DataFrame(pending).to_excel(xw, sheet_name="Not Checked Yet", index=False)
         pd.DataFrame([
@@ -301,6 +503,7 @@ def job_excel(job) -> bytes:
             [SUM_KA, job["to_check"]],
             [SUM_CHECKED, job["checked"]],
             [SUM_COASTAL, len(job["coastal"])],
+            [SUM_REJECTED, len(job.get("rejected", []))],
             [SUM_REVIEW, len(job["review"])],
             [SUM_PENDING, len(pending)],
         ], columns=["Item", "Count"]).to_excel(xw, sheet_name="Summary", index=False)
