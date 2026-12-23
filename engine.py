@@ -90,6 +90,13 @@ def limit_until():
     return until if until > datetime.now(IST) else None
 
 
+def clear_limit():
+    try:
+        os.remove(LIMIT_PATH)
+    except OSError:
+        pass
+
+
 def set_limit():
     until = next_reset()
     _write_json(LIMIT_PATH, {"until": until.isoformat()})
@@ -226,7 +233,7 @@ def run_job(job, progress=None):
             looked_up = True
             if status.startswith("stop:"):
                 job["stopped"] = status[6:]
-                if "limit" in status:
+                if status.startswith("stop: daily limit"):
                     set_limit()
                 break
             if status.startswith("blocked"):
