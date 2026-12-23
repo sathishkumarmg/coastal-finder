@@ -216,8 +216,10 @@ def create_job(data: bytes, file_name: str, include_llps=False):
 # ---------------------------------------------------------------- running
 def run_job(job, progress=None):
     """Check pending companies until done or stopped. Saves progress as it goes."""
-    use_api = bool(cc.infyner_key())
-    delay = 0.3 if use_api else 2.5
+    use_api = bool(cc.apify_token() or cc.infyner_key())
+    # Apify allows 60 requests a minute
+    delay = 1.0 if cc.apify_token() else 0.3 if use_api else 2.5
+    tries, failed_in_a_row = {}, 0
     cache = load_cache()
     job["stopped"] = ""
     while job["pending"]:
@@ -239,6 +241,20 @@ def run_job(job, progress=None):
             if status.startswith("blocked"):
                 job["stopped"] = "the lookup site is blocking requests"
                 break
+            if status.startswith("retry:"):
+                # Temporary problem: try this company again later, and pause
+                # if several different companies fail one after another
+                tries[cid] = tries.get(cid, 0) + 1
+                failed_in_a_row += 1
+                if tries[cid] < 3:
+                    job["pending"].append(job["pending"].pop(0))
+                    if failed_in_a_row >= 5:
+                        job["stopped"] = status[7:] + ". Try again in a few minutes"
+                        break
+                    continue
+                status = "lookup failed 3 times"
+            else:
+                failed_in_a_row = 0
             cache[cid] = {"address": address, "url": url, "status": status}
 
         district, pin = classify(address)
