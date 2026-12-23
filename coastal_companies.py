@@ -304,8 +304,75 @@ def infyner_lookup(cin, name):
     return "", url, last
 
 
+# --------------------------------------------------------------------------
+# Address lookup (Apify "India Company Data") - used when a token is set
+# --------------------------------------------------------------------------
+APIFY_URL = "https://data-daemon--india-company-data.apify.actor/company/"
+
+
+def apify_token():
+    return os.environ.get("APIFY_TOKEN", "").strip()
+
+
+def apify_lookup(cin, name):
+    """Status "retry: ..." means a temporary problem, worth trying again."""
+    url = APIFY_URL + cin
+    headers = {"Authorization": f"Bearer {apify_token()}",
+               "Accept": "application/json"}
+    last = ""
+    for attempt in range(3):
+        try:
+            r = requests.get(url, headers=headers, timeout=60,
+                             params={"directors": "false"})
+        except requests.RequestException as e:
+            last = e.__class__.__name__
+            time.sleep(5)
+            continue
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if not isinstance(j, dict):
+            j = {}
+        if r.status_code == 200:
+            if str(j.get("cin") or "").strip().upper() != cin:
+                return "", url, "Apify returned a different company"
+            addr = str(j.get("registeredAddress") or "").strip()
+            pin = str(j.get("pincode") or "").strip()
+            if addr and pin and pin not in addr.replace(" ", ""):
+                addr = f"{addr}, {pin}"
+            return addr, url, "ok" if addr else "found, no address"
+
+        err = j.get("error") if isinstance(j.get("error"), dict) else {}
+        kind = str(err.get("type") or err.get("code") or "")
+        msg = f"{kind}: {err.get('message') or ''}".strip(": ")[:160]
+        detail = f"(Apify said: HTTP {r.status_code}{' - ' + msg if msg else ''})"
+        low = msg.lower()
+        if r.status_code == 402 or "usage" in low or "credit" in low:
+            return "", url, f"stop: Apify's monthly credit is used up {detail}"
+        if r.status_code in (401, 403):
+            return "", url, f"stop: Apify refused the token {detail}"
+        if r.status_code == 404 and err and not err.get("type"):
+            return "", url, "not found in Apify"
+        if r.status_code == 429 or r.status_code >= 500:
+            last = f"HTTP {r.status_code}"
+            try:
+                wait = int(r.headers.get("Retry-After", 10))
+            except ValueError:
+                wait = 10
+            time.sleep(min(max(wait, 1), 60))
+            continue
+        if r.status_code == 400:
+            return "", url, f"Apify could not read this CIN {detail}"
+        # Anything else is a set-up problem, not a problem with one company
+        return "", url, f"stop: Apify lookup is not available {detail}"
+    return "", url, f"retry: Apify did not answer ({last})"
+
+
 def lookup(cin, name):
-    """Use Infyner when an API key is configured, otherwise Zaubacorp."""
+    """Use Apify if its token is set, then Infyner, otherwise Zaubacorp."""
+    if apify_token():
+        return apify_lookup(cin, name)
     if infyner_key():
         return infyner_lookup(cin, name)
     return zauba_lookup(cin, name)
