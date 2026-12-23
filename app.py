@@ -7,7 +7,7 @@ st.set_page_config(page_title="Coastal company finder", page_icon="🌊",
                    layout="centered")
 
 # Secrets -> environment (API key, optional limit-reset rule)
-for key in ("INFYNER_API_KEY", "LIMIT_RESET"):
+for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET"):
     try:
         if st.secrets.get(key, ""):
             os.environ[key] = str(st.secrets[key])
@@ -188,9 +188,14 @@ if ss.action:
                     ss.flash = ("success", "All companies in this file are already checked.")
                 else:
                     start_left = len(job["pending"])
-                    per = 0.6 if cc.infyner_key() else 3.3
+                    per = (3.5 if cc.apify_token()
+                           else 0.6 if cc.infyner_key() else 3.3)
+                    # Infyner stops at 500 lookups a day
+                    batch = (min(start_left, 500)
+                             if cc.infyner_key() and not cc.apify_token()
+                             else start_left)
                     status.write(f"Checking {start_left:,} companies... about "
-                                 f"{max(1, round(min(start_left, 500) * per / 60))} min. "
+                                 f"{max(1, round(batch * per / 60))} min. "
                                  "Keep this tab open.")
 
                     def prog(j):
