@@ -1,7 +1,8 @@
 """Sends the results Excel by email (Gmail). Settings come from Streamlit secrets:
     EMAIL_FROM          the Gmail address that sends
     EMAIL_APP_PASSWORD  a Google "app password" for it (not the normal password)
-    EMAIL_TO            who gets the results; separate addresses with commas
+    EMAIL_TO            who gets the results, until the list is changed on the
+                        app's Settings page; separate addresses with commas
 """
 import os
 import re
@@ -11,14 +12,27 @@ from email.message import EmailMessage
 XLSX = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+# engine.py replaces this. It returns the list from the Settings page, or None
+# if that list was never changed.
+saved_recipients = lambda: None  # noqa: E731
+
+
 def _settings():
     get = lambda k: os.environ.get(k, "").strip()  # noqa: E731
     to = [a.strip() for a in re.split(r"[,;]", get("EMAIL_TO")) if a.strip()]
+    saved = saved_recipients()
+    if saved is not None:
+        to = list(saved)
     return get("EMAIL_FROM"), get("EMAIL_APP_PASSWORD").replace(" ", ""), to
 
 
 def is_configured():
     return all(_settings())
+
+
+def sender_ready():
+    sender, password, _ = _settings()
+    return bool(sender and password)
 
 
 def recipients():
@@ -30,7 +44,7 @@ def explain(e):
         return ("Gmail refused the sign-in. Check EMAIL_FROM and "
                 "EMAIL_APP_PASSWORD in the app's secrets.")
     if isinstance(e, smtplib.SMTPRecipientsRefused):
-        return "Gmail refused the EMAIL_TO address. Check it in the app's secrets."
+        return "Gmail refused an address on the email list. Check it in Settings."
     return f"The email could not be sent ({e.__class__.__name__})."
 
 
