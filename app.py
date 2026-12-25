@@ -3,8 +3,9 @@ import io
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -139,6 +140,26 @@ def credit():
     return cc.apify_credit()
 
 
+def renew_day(last_day):
+    """Apify gives the last day of the month's credit; it renews the day after."""
+    try:
+        day = datetime.strptime(last_day, "%Y-%m-%d") + timedelta(days=1)
+        return day.strftime("%d %b %Y")
+    except ValueError:
+        return "the next billing month"
+
+
+def credit_line():
+    """One line with the balance, or None if it is not known."""
+    c = credit() if cc.apify_token() else None
+    if c is None:
+        return None
+    left, last_day = c
+    return (f"💳 Apify credit left: **\\${left:.2f}**, enough for about "
+            f"**{int(left / cc.APIFY_PRICE):,}** companies. "
+            f"Renews on **{renew_day(last_day)}**.")
+
+
 def credit_check(job):
     """(enough?, message), or None if there is nothing to say."""
     if not cc.apify_token():
@@ -149,11 +170,11 @@ def credit_check(job):
     cost = need * cc.APIFY_PRICE
     c = credit()
     if c is None:
-        return True, (f"This needs up to **${cost:.2f}** of Apify credit. The "
+        return True, (f"This needs up to **\\${cost:.2f}** of Apify credit. The "
                       "credit left could not be checked.")
     left, renews = c
-    msg = (f"This needs up to **${cost:.2f}** of Apify credit. You have about "
-           f"**${left:.2f}** left (renews after {renews}).")
+    msg = (f"This needs up to **\\${cost:.2f}** of Apify credit. You have about "
+           f"**\\${left:.2f}** left (renews on {renew_day(renews)}).")
     if cost <= left:
         return True, msg
     return False, (msg + f" That covers about {int(left / cc.APIFY_PRICE):,} of "
@@ -357,6 +378,9 @@ def upload_section():
             st.warning("Starting this file replaces the progress on the current "
                        "file. Download its results first if you still need them.")
 
+    line = credit_line()
+    if line:
+        st.caption(line)
     reason = ("Choose a file first" if up is None
               else "This file is already loaded" if same
               else "Available when the lookup limit resets" if limit else None)
@@ -568,9 +592,13 @@ def companies_section():
         return
     if shown("chart"):
         counts = view.groupby("District").size().reset_index(name="Companies")
-        st.bar_chart(counts, x="District", y="Companies", horizontal=True, x_label="",
-                     y_label="", color=THEMES[theme_name()]["primaryColor"],
-                     height=70 + 45 * len(counts))
+        bars = alt.Chart(counts).mark_bar(
+            color=THEMES[theme_name()]["primaryColor"]).encode(
+            x=alt.X("Companies:Q", title=None, scale=alt.Scale(domainMin=0),
+                    axis=alt.Axis(tickMinStep=1, format="d")),
+            y=alt.Y("District:N", title=None),
+            tooltip=["District", "Companies"])
+        st.altair_chart(bars.properties(height=40 + 45 * len(counts)), width="stretch")
     if shown("list"):
         st.caption(f"Showing {len(view):,} of {len(df):,} companies · "
                    f"⭐ {int(df['⭐'].sum()):,} bookmarked")
@@ -679,6 +707,23 @@ def email_settings():
             st.error(notifier.explain(e))
 
 
+def credit_settings():
+    if not cc.apify_token():
+        return
+    st.subheader("Apify credit")
+    line = credit_line()
+    if line:
+        st.write(line)
+        st.caption("If it runs out during a file, the app pauses and emails the results "
+                   "so far. After the renewal date, open the app and press Resume, or "
+                   "upload the last results Excel if the file is no longer there.")
+    else:
+        st.warning("The credit could not be read. See Billing at console.apify.com.")
+    if st.button("Refresh the balance"):
+        credit.clear()
+        st.rerun()
+
+
 def sheet_settings():
     st.subheader("Google Sheet")
     if not store.is_configured():
@@ -712,5 +757,6 @@ with settings_page:
         st.toggle(label, key=f"section_{key}", help=about, on_change=save_sections)
     if running or not job or job["pending"]:
         excel_options()  # shown next to the download button once finished
+    credit_settings()
     email_settings()
     sheet_settings()
