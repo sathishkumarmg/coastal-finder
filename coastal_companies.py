@@ -373,7 +373,8 @@ def apify_lookup(cin, name):
             pin = str(j.get("pincode") or "").strip()
             if addr and pin and pin not in addr.replace(" ", ""):
                 addr = f"{addr}, {pin}"
-            return addr, url, "ok" if addr else "found, no address"
+            details = {k: str(j.get(k) or "").strip() for k in ("email", "website")}
+            return addr, url, "ok" if addr else "found, no address", details
 
         err = j.get("error") if isinstance(j.get("error"), dict) else {}
         kind = str(err.get("type") or err.get("code") or "")
