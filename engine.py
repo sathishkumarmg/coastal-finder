@@ -4,6 +4,7 @@ import io
 import json
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -13,6 +14,8 @@ import pandas as pd
 
 import coastal_companies as cc
 import notifier
+import store
+from industry import industry
 from coastal_companies import CIN_RE, LLPIN_RE, classify, find_col, load_rows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,11 +25,17 @@ CACHE_PATH = os.path.join(DATA_DIR, "lookup_cache.json")
 JOB_PATH = os.path.join(DATA_DIR, "current_job.json")
 LIMIT_PATH = os.path.join(DATA_DIR, "limit.json")
 STATUS_PATH = os.path.join(DATA_DIR, "run_status.json")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+COASTAL_PATH = os.path.join(DATA_DIR, "coastal.json")
+MARKS_PATH = os.path.join(DATA_DIR, "bookmarks_unsent.json")
+SHEET_INFO_PATH = os.path.join(DATA_DIR, "sheet.json")
+SHEET_EVERY = 50        # save to the Google Sheet after this many companies
 BACKUP_EVERY = 250      # email a backup after this many companies
 IST = timezone(timedelta(hours=5, minutes=30))
 
-ADDED_COLS = ["Registered Address", "PIN Code", "District", "Lookup URL",
-              "Lookup Status"]
+ADDED_COLS = ["Registered Address", "PIN Code", "District", "Industry",
+              "Company Email", "Company Website", "Lookup URL", "Lookup Status"]
+OPTIONAL_COLS = ["Industry", "Company Email", "Company Website"]
 SUM_TOTAL = "Rows in MCA file"
 SUM_KA = "Karnataka rows to check"
 SUM_CHECKED = "Checked"
@@ -61,6 +70,243 @@ def save_cache(cache):
         _write_json(CACHE_PATH, cache)
     except Exception:
         pass
+
+
+def _ids(rec):
+    """(CIN, name, registration date) from a row, whatever its columns are called."""
+    def pick(*words):
+        return next((k for k in rec if any(w in str(k).lower() for w in words)), None)
+    id_key = pick("cin", "llpin") or next(iter(rec), None)
+    name_key, date_key = pick("name"), pick("date")
+    return (str(rec.get(id_key) or "").strip().upper(),
+            str(rec.get(name_key) or "").strip(),
+            str(rec.get(date_key) or "").strip())
+
+
+def _month(date):
+    """"04-05-2026" -> "2026-05"."""
+    m = re.match(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", date)
+    if m:
+        return f"{m[3]}-{int(m[2]):02d}"
+    m = re.match(r"(\d{4})-(\d{2})-\d{2}", date)
+    return f"{m[1]}-{m[2]}" if m else ""
+
+
+def _remember(cache, cid, rec, address, url, file_name, details=None):
+    """Keep an address for next time. "row" waits there until the Google Sheet
+    has it, so a failed save is simply tried again later."""
+    if cache.get(cid, {}).get("status") == "ok":
+        return
+    _, name, date = _ids(rec)
+    district, pin = classify(address)
+    coastal = ("Check" if district and "(check)" in district
+               else "Yes" if district else "No")
+    details = details or {}
+    email, website = details.get("email", ""), details.get("website", "")
+    cache[cid] = {"address": address, "url": url, "status": "ok",
+                  "email": email, "website": website, "row": [
+        cid, name, date, district or "", coastal, address, pin, _month(date),
+        file_name, url, datetime.now(IST).strftime("%Y-%m-%d"),
+        industry(cid), email, website]}
+    if coastal != "No":
+        _add_coastal([cache[cid]["row"]])
+
+
+_coastal_lock = threading.Lock()
+_send_lock = threading.Lock()
+BOOKMARK = 14           # position of "Bookmarked" in a coastal row
+
+
+def coastal_rows():
+    """Every coastal company known, from all months. Each row has the columns of
+    the sheet's Companies tab."""
+    return list(_read_json(COASTAL_PATH, {}).values())
+
+
+def _add_coastal(rows, start_again=False):
+    with _coastal_lock:
+        old = _read_json(COASTAL_PATH, {})
+        known = {} if start_again else old
+        marks = _read_json(MARKS_PATH, {})
+        for r in rows:
+            r = (list(r) + [""] * (BOOKMARK + 1))[:BOOKMARK + 1]
+            # A bookmark the sheet doesn't have yet wins over what it sent
+            r[BOOKMARK] = marks.get(r[0], r[BOOKMARK])
+            known[r[0]] = r
+        _write_json(COASTAL_PATH, known)
+
+
+def set_bookmarks(marks):
+    """marks is {CIN: True or False}. Shown at once; the sheet gets it in the
+    background so nobody has to wait."""
+    with _coastal_lock:
+        known, unsent = _read_json(COASTAL_PATH, {}), _read_json(MARKS_PATH, {})
+        for cin, on in marks.items():
+            if cin in known:
+                known[cin][BOOKMARK] = unsent[cin] = "Yes" if on else ""
+        _write_json(COASTAL_PATH, known)
+        _write_json(MARKS_PATH, unsent)
+    if store.is_configured():
+        threading.Thread(target=_send_quietly, daemon=True).start()
+
+
+def unsent_bookmarks():
+    return len(_read_json(MARKS_PATH, {}))
+
+
+def send_bookmarks():
+    """Send waiting bookmarks. A company the sheet doesn't have yet keeps waiting
+    until it is there."""
+    with _send_lock:
+        sending = _read_json(MARKS_PATH, {})
+        if not sending or not store.is_configured():
+            return
+        saved = store.save_bookmarks(sending)
+        with _coastal_lock:
+            now = _read_json(MARKS_PATH, {})
+            for cin in saved:
+                if now.get(cin) == sending[cin]:    # not changed meanwhile
+                    now.pop(cin, None)
+            _write_json(MARKS_PATH, now)
+
+
+def _send_quietly():
+    try:
+        send_bookmarks()
+    except Exception:
+        pass  # still waiting, so it goes with the next save or sync
+
+
+def settings():
+    """What was chosen on the Settings page. Missing keys mean "never changed"."""
+    s = _read_json(SETTINGS_PATH, {})
+    return s if isinstance(s, dict) else {}
+
+
+def save_settings(**changes):
+    """Keep the settings here and in the Google Sheet. Raises SheetError if the
+    sheet could not be reached; the change is then sent on the next sync."""
+    s = {**settings(), **changes, "unsent": True}
+    _write_json(SETTINGS_PATH, s)
+    if store.is_configured():
+        _send_settings()
+
+
+def _send_settings():
+    s = {k: v for k, v in settings().items() if k != "unsent"}
+    store.save_settings(s)
+    _write_json(SETTINGS_PATH, s)
+
+
+notifier.saved_recipients = lambda: settings().get("emails")
+
+
+def hidden_cols():
+    """Optional columns the user has switched off for the Excel."""
+    return [c for c in settings().get("hidden", []) if c in OPTIONAL_COLS]
+
+
+def base_name(file_name):
+    """The file's name without the endings added by results files and browsers."""
+    name = os.path.splitext(os.path.basename(file_name))[0]
+    while True:
+        short = re.sub(r"(_Coastal_Karnataka|\s*\(\d+\))$", "", name).strip()
+        if short == name or not short:
+            return name
+        name = short
+
+
+def file_row(job):
+    """One line for the Files tab: how far this file has got."""
+    months = {}
+    rows = [p[3] for p in job["pending"]]
+    for key in ("coastal", "review", "rejected"):
+        rows += job.get(key, [])
+    for rec in rows:
+        m = _month(_ids(rec)[2])
+        if m:
+            months[m] = months.get(m, 0) + 1
+    left = len(job["pending"])
+    return [base_name(job["file_name"]),
+            max(months, key=months.get) if months else "",
+            job["to_check"], job["checked"], len(job["coastal"]),
+            len(job["review"]), left, "Not finished" if left else "Complete",
+            datetime.now(IST).strftime("%d %b %Y, %I:%M %p")]
+
+
+def push_file(job):
+    files = store.save_file(file_row(job))
+    info = sheet_info()
+    info["files"] = files
+    _write_json(SHEET_INFO_PATH, info)
+
+
+def sheet_info():
+    """{"url", "count", "files", "pid"} from the last time the sheet was read."""
+    return _read_json(SHEET_INFO_PATH, {})
+
+
+def pull_sheet():
+    """Bring companies saved in the Google Sheet into the app's memory."""
+    _send_quietly()
+    sheet = store.load()
+    rows, saved = sheet["rows"], sheet.get("settings")
+    files, url = sheet.get("files") or [], str(sheet.get("url") or "")
+    if settings().get("unsent"):
+        try:
+            _send_settings()
+        except store.SheetError:
+            pass  # still marked as unsent, so it is tried again next time
+    elif isinstance(saved, dict):
+        _write_json(SETTINGS_PATH, saved)
+    cache = load_cache()
+    for cid, address, link, *more in rows:
+        email, website = (more + ["", ""])[:2]
+        entry = cache.get(cid, {})
+        if entry.get("status") == "ok":
+            entry.pop("row", None)      # already in the sheet
+        else:
+            cache[cid] = {"address": address, "url": link, "status": "ok",
+                          "email": email, "website": website}
+    save_cache(cache)
+    # The sheet decides what is listed, plus anything not sent to it yet
+    waiting = [e["row"] for e in cache.values()
+               if e.get("row") and e["row"][4] != "No"]
+    _add_coastal(sheet["coastal"] + waiting, start_again=True)
+    _write_json(SHEET_INFO_PATH, {"read": time.time(), "url": url, "count": len(rows), "files": files,
+                                  "pid": os.getpid()})
+    return len(rows)
+
+
+def push_sheet(cache):
+    """Send companies the sheet doesn't have yet. Returns how many were sent."""
+    waiting = [c for c, e in cache.items() if e.get("row")]
+    if waiting and store.is_configured():
+        store.save([cache[c]["row"] for c in waiting])
+        for c in waiting:
+            cache[c].pop("row", None)
+        _send_quietly()
+        return len(waiting)
+    return 0
+
+
+def sync_sheet(job=None):
+    """Read the sheet, then send it anything it is missing. Only call this when
+    no run is going."""
+    if not store.is_configured():
+        return 0
+    pull_sheet()
+    send_bookmarks()
+    cache = load_cache()
+    sent = push_sheet(cache)
+    if sent:
+        save_cache(cache)
+        info = sheet_info()
+        info["count"] = info.get("count", 0) + sent
+        _write_json(SHEET_INFO_PATH, info)
+    if job and job["checked"]:
+        push_file(job)
+    return sent
 
 
 def load_job():
@@ -176,6 +422,7 @@ def _sheet_records(sheets, name):
 def create_job(data: bytes, file_name: str, include_llps=False):
     """Start a job from an MCA file, or continue one from a downloaded result file."""
     jid = file_id(data)
+    file_name = base_name(file_name) + ".xlsx"
     if is_result_file(data):
         sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, dtype=str)
         summary = {}
@@ -206,7 +453,29 @@ def create_job(data: bytes, file_name: str, include_llps=False):
         coastal = _sheet_records(sheets, "Coastal Karnataka")
         review = _sheet_records(sheets, "Needs Manual Check")
         rejected = _sheet_records(sheets, "Not Coastal")
-        to_check = summary.get(SUM_KA, 0) or (len(pending) + len(coastal) + len(review))
+        to_check = summary.get(SUM_KA, 0) or (len(pending) + len(coastal)
+                                              + len(review) + len(rejected))
+        # Judge saved addresses again, in case the matching rules have improved,
+        # and remember them so they are never looked up again
+        cache, checked_rows = load_cache(), coastal + rejected
+        coastal, rejected = [], []
+        for row in checked_rows:
+            address = str(row.get("Registered Address") or "")
+            district, pin = classify(address)
+            cid = _ids(row)[0]
+            saved = cache.get(cid, {})
+            details = {"email": row.get("Company Email") or saved.get("email", ""),
+                       "website": row.get("Company Website") or saved.get("website", "")}
+            row.update({"District": district or "", "PIN Code": pin,
+                        "Industry": industry(cid),
+                        "Company Email": details["email"],
+                        "Company Website": details["website"]})
+            (coastal if district else rejected).append(row)
+            if cid and address:
+                rec = {k: v for k, v in row.items() if k not in ADDED_COLS}
+                _remember(cache, cid, rec, address,
+                          str(row.get("Lookup URL") or ""), file_name, details)
+        save_cache(cache)
         job = {"id": jid, "file_name": file_name, "total": summary.get(SUM_TOTAL, 0),
                "to_check": to_check, "checked": to_check - len(pending),
                "pending": pending, "coastal": coastal, "review": review,
@@ -226,13 +495,16 @@ _start_lock = threading.Lock()
 _pause = threading.Event()
 
 
-def _finish_company(job, item, address, url, status):
+def _finish_company(job, item, address, url, status, details=None):
     """Put a checked company on the right list and take it off the queue."""
     cid, name, _, rec = item
     district, pin = classify(address)
     out = dict(rec)
     out.update({"Registered Address": address, "PIN Code": pin,
-                "District": district or "", "Lookup URL": url,
+                "District": district or "", "Industry": industry(cid),
+                "Company Email": (details or {}).get("email", ""),
+                "Company Website": (details or {}).get("website", ""),
+                "Lookup URL": url,
                 "Lookup Status": status})
     if district:
         job["coastal"].append(out)
@@ -258,7 +530,8 @@ def _lookup_one(cid, name):
     return result
 
 
-def run_job(job, tick=None, backup=None, should_pause=lambda: False):
+def run_job(job, tick=None, backup=None, should_pause=lambda: False,
+            to_sheet=None):
     """Check pending companies until done or stopped. Saves progress as it goes.
     Only this thread changes the job; worker threads just do lookups."""
     workers = cc.APIFY_WORKERS if cc.apify_token() else 1
@@ -266,7 +539,7 @@ def run_job(job, tick=None, backup=None, should_pause=lambda: False):
     job["stopped"] = ""
     tries, failed_in_a_row = {}, 0
     in_flight = {}          # future -> item
-    last_saved = last_backup = job["checked"]
+    last_saved = last_backup = last_sheet = job["checked"]
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
@@ -284,9 +557,11 @@ def run_job(job, tick=None, backup=None, should_pause=lambda: False):
                     cid, name, file_addr, _ = item
                     saved = cache.get(cid, {})
                     if file_addr:
+                        _remember(cache, cid, item[3], file_addr, "", job["file_name"])
                         _finish_company(job, item, file_addr, "", "from file")
                     elif saved.get("status") == "ok":
-                        _finish_company(job, item, saved["address"], saved["url"], "ok")
+                        _finish_company(job, item, saved["address"], saved["url"],
+                                        "ok", saved)
                     else:
                         in_flight[pool.submit(_lookup_one, cid, name)] = item
 
@@ -300,7 +575,8 @@ def run_job(job, tick=None, backup=None, should_pause=lambda: False):
             for fut in done:
                 item = in_flight.pop(fut)
                 cid = item[0]
-                address, url, status = fut.result()
+                address, url, status, *more = fut.result()
+                details = more[0] if more else {}
                 if status.startswith("stop:"):
                     job["stopped"] = status[6:]
                     if status.startswith("stop: daily limit"):
@@ -324,12 +600,20 @@ def run_job(job, tick=None, backup=None, should_pause=lambda: False):
                     status = "lookup failed 3 times"
                 else:
                     failed_in_a_row = 0
-                cache[cid] = {"address": address, "url": url, "status": status}
-                _finish_company(job, item, address, url, status)
+                if status == "ok":
+                    _remember(cache, cid, item[3], address, url, job["file_name"],
+                              details)
+                else:
+                    cache[cid] = {"address": address, "url": url, "status": status}
+                _finish_company(job, item, address, url, status, details)
 
             if job["checked"] - last_saved >= 10:
                 last_saved = job["checked"]
                 save_job(job)
+                save_cache(cache)
+            if to_sheet and job["checked"] - last_sheet >= SHEET_EVERY:
+                last_sheet = job["checked"]
+                to_sheet(cache)
                 save_cache(cache)
             if backup and job["pending"] and not job["stopped"] \
                     and job["checked"] - last_backup >= BACKUP_EVERY:
@@ -340,6 +624,9 @@ def run_job(job, tick=None, backup=None, should_pause=lambda: False):
 
     save_job(job)
     save_cache(cache)
+    if to_sheet:
+        to_sheet(cache)
+        save_cache(cache)
     return job
 
 
@@ -393,7 +680,9 @@ def start_background(job):
                   "started": time.time(), "started_checked": job["checked"],
                   "checked": job["checked"], "to_check": job["to_check"],
                   "coastal": len(job["coastal"]), "left": len(job["pending"]),
-                  "file_name": job["file_name"], "email": "", "email_error": ""}
+                  "file_name": job["file_name"], "email": "", "email_error": "",
+                  "sheet_saved": 0, "sheet_error": "",
+                  "reused": len(job["pending"]) - lookups_needed(job)}
         _write_json(STATUS_PATH, status)
         threading.Thread(target=_background, args=(job, status),
                          daemon=True).start()
@@ -427,8 +716,21 @@ def _background(job, status):
             status["email_error"] = notifier.explain(e)
         write(force=True)
 
+    def to_sheet(cache):
+        """A Google Sheet problem must never stop the run either."""
+        if not store.is_configured():
+            return
+        write(force=True)
+        try:
+            status["sheet_saved"] += push_sheet(cache)
+            push_file(job)
+            status["sheet_error"] = ""
+        except Exception as e:
+            status["sheet_error"] = str(e)
+        write(force=True)
+
     try:
-        run_job(job, tick=lambda j: write(), backup=lambda j: email("Backup"),
+        run_job(job, tick=lambda j: write(), to_sheet=to_sheet, backup=lambda j: email("Backup"),
                 should_pause=_pause_requested)
         if not job["pending"]:
             email("Finished")
@@ -461,12 +763,9 @@ def retry_failed(job):
     again = []
     for row in job["review"]:
         rec = {k: v for k, v in row.items() if k not in ADDED_COLS}
-        id_key = next((k for k in rec if "cin" in k.lower() or "llpin" in k.lower()),
-                      next(iter(rec), None))
-        name_key = next((k for k in rec if "name" in k.lower()), None)
-        cid = str(rec.get(id_key) or "").strip().upper()
+        cid, name, _ = _ids(rec)
         if cid:
-            again.append([cid, str(rec.get(name_key) or ""), "", rec])
+            again.append([cid, name, "", rec])
     if again:
         job["review"] = []
         job["pending"] += again
@@ -484,7 +783,17 @@ def lookups_needed(job):
 
 
 # ---------------------------------------------------------------- output
+def _table(rows, hidden):
+    """Rows as a table: MCA's own columns first, then ours, without hidden ones."""
+    df = pd.DataFrame(rows)
+    ours = [c for c in ADDED_COLS if c in df.columns]
+    df = df[[c for c in df.columns if c not in ours]
+            + [c for c in ours if c not in hidden]]
+    return df
+
+
 def job_excel(job) -> bytes:
+    hidden = hidden_cols()
     pending = []
     for cid, name, _, rec in job["pending"]:
         out = dict(rec)
@@ -492,10 +801,10 @@ def job_excel(job) -> bytes:
         pending.append(out)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        pd.DataFrame(job["coastal"] or [{"Registered Address": None}]).iloc[
+        _table(job["coastal"] or [{"Registered Address": None}], hidden).iloc[
             : len(job["coastal"])].to_excel(xw, sheet_name="Coastal Karnataka", index=False)
-        pd.DataFrame(job["review"]).to_excel(xw, sheet_name="Needs Manual Check", index=False)
-        pd.DataFrame(job.get("rejected", [])).to_excel(xw, sheet_name="Not Coastal", index=False)
+        _table(job["review"], hidden).to_excel(xw, sheet_name="Needs Manual Check", index=False)
+        _table(job.get("rejected", []), hidden).to_excel(xw, sheet_name="Not Coastal", index=False)
         if pending:
             pd.DataFrame(pending).to_excel(xw, sheet_name="Not Checked Yet", index=False)
         pd.DataFrame([
