@@ -1,7 +1,11 @@
 import hmac
+import io
 import os
+import re
+import time
 from datetime import datetime
 
+import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Coastal company finder", page_icon="🌊",
@@ -9,7 +13,8 @@ st.set_page_config(page_title="Coastal company finder", page_icon="🌊",
 
 # Secrets -> environment (the background run cannot read st.secrets)
 for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET",
-            "EMAIL_FROM", "EMAIL_APP_PASSWORD", "EMAIL_TO"):
+            "EMAIL_FROM", "EMAIL_APP_PASSWORD", "EMAIL_TO",
+            "SHEET_URL", "SHEET_KEY"):
     try:
         if st.secrets.get(key, ""):
             os.environ[key] = str(st.secrets[key])
@@ -19,6 +24,57 @@ for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET",
 import coastal_companies as cc  # noqa: E402
 import engine as en  # noqa: E402
 import notifier  # noqa: E402
+import store  # noqa: E402
+
+# ---------------------------------------------------------------- look
+THEMES = {
+    "Sea breeze": dict(
+        base="light", primaryColor="#0E6B7A", backgroundColor="#F6FAFA",
+        secondaryBackgroundColor="#E3EFF0", textColor="#16323A",
+        borderColor="#C9DADD"),
+    "Office blue": dict(
+        base="light", primaryColor="#1F5FBF", backgroundColor="#FFFFFF",
+        secondaryBackgroundColor="#EEF2F8", textColor="#1B2433",
+        borderColor="#D5DDE9"),
+    "Areca green": dict(
+        base="light", primaryColor="#2F7D4F", backgroundColor="#FFFFFF",
+        secondaryBackgroundColor="#EAF3EC", textColor="#1D2E24",
+        borderColor="#CBDDD0"),
+    "Night harbour": dict(
+        base="dark", primaryColor="#2A9CA3", backgroundColor="#0E1B24",
+        secondaryBackgroundColor="#172A36", textColor="#E4EEF1",
+        borderColor="#2B4351"),
+}
+# Optional parts of the page: all off until switched on in Settings
+SECTIONS = {
+    "months": ("Files already checked", "Which months and files are done"),
+    "chart": ("Coastal companies by district", "A chart that follows the search and filters"),
+    "list": ("Company list with search and filters",
+             "The coastal companies of every month, with live search"),
+}
+
+
+def theme_name():
+    name = en.settings().get("theme")
+    return name if name in THEMES else "Sea breeze"
+
+
+def apply_theme():
+    """Use the chosen colours. They are the same for everyone using the app."""
+    try:
+        from streamlit import config
+        changed = False
+        for option, value in THEMES[theme_name()].items():
+            if config.get_option(f"theme.{option}") != value:
+                config.set_option(f"theme.{option}", value)
+                changed = True
+    except Exception:
+        return  # colours are never worth stopping the app for
+    if changed:
+        st.rerun()
+
+
+apply_theme()
 
 MCA_URL = ("https://www.mca.gov.in/content/mca/global/en/data-and-reports/"
            "company-llp-info/incorporated-closed-month.html")
@@ -124,8 +180,68 @@ def live_progress():
         st.write("⏱ Working out the time left...")
     if s.get("email"):
         st.caption(f"💾 {s['email']}")
+    show_reused(s)
+    if s.get("sheet_saved"):
+        st.caption(f"📒 {s['sheet_saved']:,} new companies saved to the Google Sheet")
+    if s.get("sheet_error"):
+        st.warning(f"The lookups are fine, but the Google Sheet is not saving yet: "
+                   f"{s['sheet_error']} The app will keep trying.")
     if s.get("email_error"):
         st.warning(f"The lookups are fine, but: {s['email_error']}")
+
+
+def change_settings(**changes):
+    try:
+        en.save_settings(**changes)
+    except store.SheetError as e:
+        ss.flash = ("warning", f"Changed, but not saved in the Google Sheet yet: {e}")
+
+
+def save_options():
+    change_settings(hidden=[c for c in en.OPTIONAL_COLS
+                            if not ss.get(f"show_{c}", True)])
+
+
+def shown(section):
+    return section in en.settings().get("sections", [])
+
+
+def excel_options():
+    """Tick boxes for the optional columns. They only change the Excel: the
+    details are always kept, so ticking one later costs nothing."""
+    hidden = en.hidden_cols()
+    st.markdown("**Include in the Excel**")
+    labels = {"Industry": "Industry", "Company Email": "Email",
+              "Company Website": "Website"}
+    for box, (col, label) in zip(st.columns(3), labels.items()):
+        ss[f"show_{col}"] = col not in hidden
+        box.checkbox(label, key=f"show_{col}", on_change=save_options)
+    st.caption("No extra cost. Very new companies often have no email or website "
+               "yet. Companies checked before this option was added show only the "
+               "industry.")
+
+
+def read_sheet(job=None):
+    """Get saved companies from the Google Sheet before spending any credit."""
+    if not store.is_configured():
+        return
+    try:
+        with st.spinner("Reading saved companies from the Google Sheet..."):
+            en.sync_sheet(job)
+    except store.SheetError as e:
+        # Fine if it was read earlier in this session of the server: the app
+        # still remembers those companies
+        if en.sheet_info().get("pid") != os.getpid():
+            raise ValueError(
+                f"{e} The file was not started, so you don't pay twice for "
+                "companies saved in the sheet. Fix this or try again. To run "
+                "without the sheet, remove SHEET_URL from the secrets.") from None
+
+
+def show_reused(status):
+    if status.get("reused"):
+        st.caption(f"♻️ {status['reused']:,} companies were checked before and "
+                   "reused at no cost")
 
 
 # ---------------------------------------------------------------- actions
@@ -144,6 +260,7 @@ if ss.action:
                 raise ValueError("No file selected.")
             with st.spinner("Reading the file..."):
                 job = en.create_job(f.getvalue(), f.name)
+            read_sheet(job)
             if job["to_check"] == 0:
                 ss.flash = ("warning", "No Karnataka companies were found in this file.")
             elif not job["pending"]:
@@ -155,6 +272,11 @@ if ss.action:
                                 "enough Apify credit. See the details below.")
                 else:
                     en.start_background(job)
+        elif action == "sync":
+            sent = en.sync_sheet(en.load_job())
+            ss.flash = ("success", "The Google Sheet is connected. It has "
+                        f"{en.sheet_info().get('count', 0):,} companies"
+                        + (f", including {sent:,} added now." if sent else "."))
         elif action in ("resume", "retry"):
             job = en.load_job()
             if job is None:
@@ -162,6 +284,7 @@ if ss.action:
                                  "results file to continue.")
             if action == "retry":
                 en.retry_failed(job)
+            read_sheet()
             if job["pending"]:
                 en.clear_limit()  # a paused job can always be tried again
                 en.start_background(job)
@@ -170,141 +293,424 @@ if ss.action:
     st.rerun()
 
 # ---------------------------------------------------------------- header
+job = en.load_job()
+running = en.is_running()
+
+# Read the sheet after a restart, and again when the copy here is 5 minutes old,
+# so changes made in the sheet show up too
+sheet_problem = None
+info = en.sheet_info()
+if store.is_configured() and not running \
+        and (info.get("pid") != os.getpid() or time.time() - info.get("read", 0) > 300) \
+        and time.time() - ss.get("sheet_tried", 0) > 300:
+    ss.sheet_tried = time.time()
+    try:
+        with st.spinner("Reading the Google Sheet..."):
+            en.pull_sheet()
+    except Exception as e:
+        sheet_problem = str(e)
+    apply_theme()
+
+limit = en.limit_until()
+emails = notifier.is_configured()
+files_done = {r[0]: r for r in en.sheet_info().get("files") or [] if len(r) >= 9}
+
 st.title("Coastal company finder")
-st.write(
-    "Upload a monthly **Companies and LLPs registered** file from the MCA "
-    "website. You'll get back an Excel sheet of the companies registered in "
-    "**Dakshina Kannada, Udupi and Uttara Kannada**, with their addresses.")
-st.markdown(f"📥 Download the monthly file from the "
-            f"[MCA website ↗]({MCA_URL})")
+st.caption("New companies in Dakshina Kannada, Udupi and Uttara Kannada, "
+           "with their addresses")
 
 if ss.flash:
     kind, msg = ss.flash
     getattr(st, kind)(msg)
     ss.flash = None
+if sheet_problem:
+    st.warning(sheet_problem)
 
-job = en.load_job()
-limit = en.limit_until()
-running = en.is_running()
-emails = notifier.is_configured()
+page, settings_page = st.tabs(["🔎 Check a file", "⚙️ Settings"])
 
-# ---------------------------------------------------------------- current file
-if job:
-    left, total = len(job["pending"]), job["to_check"]
-    with st.container(border=True):
-        st.subheader("Current file")
-        st.caption(job["file_name"])
-        if running:
-            if emails:
-                st.success("Running on the server. You can close this tab or turn "
-                           "off your laptop. The Excel will be emailed to "
-                           f"**{', '.join(notifier.recipients())}** when it's done. "
-                           "If no email arrives by the finish time below, open "
-                           "this page and check.")
-            else:
-                st.info("Running on the server. You can close this tab or turn off "
-                        "your laptop. Email is not set up, so **come back to this "
-                        "page today to download the Excel**.")
-            live_progress()
-        else:
-            st.progress(min(1.0, job["checked"] / total) if total else 1.0)
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Checked", f"{job['checked']:,} / {total:,}")
-            c2.metric("Coastal found", f"{len(job['coastal']):,}")
-            c3.metric("CINs left", f"{left:,}")
-            if left == 0:
-                st.success("All companies checked. Download the final Excel below.")
-            elif limit:
-                countdown(limit)
-                if job.get("stopped"):
-                    st.caption(f"Reason: {job['stopped']}")
-            elif en.was_interrupted():
-                st.warning("The app restarted during the run. The progress above "
-                           "was saved. Press Resume to continue.")
-            elif job.get("stopped"):
-                st.info(f"Paused: {job['stopped']}. Press Resume to continue.")
-            if left:
-                check = credit_check(job)
-                if check:
-                    (st.caption if check[0] else st.warning)(check[1])
-            last = en.run_status()
-            if last.get("file_name") == job["file_name"]:
-                if last.get("email"):
-                    st.caption(f"💾 {last['email']}")
-                if last.get("email_error"):
-                    st.warning(last["email_error"])
-
-        b1, b2 = st.columns(2)
-        if running:
-            b1.button("⏸ Pause", on_click=set_action, args=("pause",))
-        elif left:
-            label = ("▶ Try again now" if limit
-                     else "▶ Resume" if job["checked"] else "▶ Start")
-            b1.button(label, type="primary", on_click=set_action, args=("resume",))
-        elif job["review"]:
-            b1.button(f"🔁 Retry {len(job['review']):,} without an address",
-                      on_click=set_action, args=("retry",))
-        b2.download_button(
-            "⬇ Download Excel" if left == 0
-            else "⬇ Download results so far" if running
-            else f"⬇ Download results so far ({job['checked']:,} checked)",
-            # During a run, build the file when clicked so it is up to date
-            data=(lambda: en.job_excel(en.load_job())) if running
-            else en.job_excel(job),
-            file_name=os.path.splitext(job["file_name"])[0] + "_Coastal_Karnataka.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        if left and not running:
-            st.caption("Tip: keep the downloaded file. If the app ever forgets "
-                       "this progress, upload that file to continue.")
-else:
-    st.caption("No file in progress. If you had started one, upload the latest "
-               "results Excel (from your email or downloads) to continue.")
 
 # ---------------------------------------------------------------- upload
-st.subheader("Upload a new file" if job else "Upload a file")
-up = st.file_uploader("MCA Excel file, or a results file to continue",
-                      type=["xlsx", "xls"], key="upload", disabled=running)
-st.caption("ℹ️ **Companies only. LLPs are not checked.** An LLP's number doesn't show "
-           "its state, so every LLP in India would have to be looked up. "
-           "Coastal LLPs will not appear in the results.")
+def upload_section():
+    st.markdown("Upload the monthly **Companies and LLPs registered** file from the "
+                f"[MCA website ↗]({MCA_URL}).")
+    up = st.file_uploader("MCA Excel file, or a results file to continue",
+                          type=["xlsx", "xls"], key="upload")
+    st.caption("ℹ️ **Companies only. LLPs are not checked.** An LLP's number doesn't "
+               "show its state, so every LLP in India would have to be looked up.")
 
-same = False
-if up is not None and not running:
-    same = bool(job) and en.file_id(up.getvalue()) == job["id"]
+    same = up is not None and bool(job) and en.file_id(up.getvalue()) == job["id"]
     if same:
-        st.info("This file is already loaded above. "
+        st.info("This file is already loaded. "
                 + ("Use the button above to continue." if job["pending"]
                    else "It's complete."))
-    elif job and job["pending"]:
-        st.warning("Starting this file replaces the progress on the current "
-                   "file. Download its results first if you still need them.")
+    elif up is not None:
+        seen = files_done.get(en.base_name(up.name))
+        if seen and seen[7] == "Complete":
+            st.info(f"This file was already checked ({seen[4]} coastal, "
+                    f"{seen[8]}). You don't need to check it again. If you do, "
+                    "companies saved in the sheet are reused.")
+        elif seen and "_Coastal_Karnataka" not in up.name:
+            st.warning(f"This file was already started: {seen[3]} of {seen[2]} "
+                       "checked. To continue, it's safest to upload its latest "
+                       "**results Excel** instead of the original MCA file.")
+        if job and job["pending"]:
+            st.warning("Starting this file replaces the progress on the current "
+                       "file. Download its results first if you still need them.")
 
-reason = None
-if running:
-    reason = "Another file is being checked"
-elif up is None:
-    reason = "Choose a file first"
-elif same:
-    reason = "This file is already loaded"
-elif limit:
-    reason = "Available when the lookup limit resets"
+    reason = ("Choose a file first" if up is None
+              else "This file is already loaded" if same
+              else "Available when the lookup limit resets" if limit else None)
+    st.button("Find coastal companies", type="primary", on_click=set_action,
+              args=("start",), disabled=reason is not None, help=reason,
+              width="stretch")
 
-st.button("Find coastal companies", type="primary", on_click=set_action,
-          args=("start",), disabled=reason is not None, help=reason)
-if limit and up is not None and not same:
-    st.caption("Lookups are paused until the limit resets (see the timer above).")
 
-# ---------------------------------------------------------------- email
-with st.expander("📧 Email settings"):
+# ---------------------------------------------------------------- current file
+def download(finished):
+    st.download_button(
+        "⬇ Download Excel" if finished
+        else "⬇ Download results so far" if running
+        else f"⬇ Download results so far ({job['checked']:,} checked)",
+        # During a run, build the file when clicked so it is up to date
+        data=(lambda: en.job_excel(en.load_job())) if running else en.job_excel(job),
+        file_name=os.path.splitext(job["file_name"])[0] + "_Coastal_Karnataka.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary" if finished else "secondary", width="stretch")
+
+
+def running_section():
+    st.subheader("⏳ Checking addresses")
+    st.caption(job["file_name"])
     if emails:
-        st.write(f"Results go to **{', '.join(notifier.recipients())}**: when a file "
-                 f"finishes, if it pauses, and a backup every {en.BACKUP_EVERY} companies.")
-        if st.button("Send a test email"):
-            try:
-                notifier.send_test()
-                st.success("Sent. Check the inbox, and the spam folder too.")
-            except Exception as e:
-                st.error(notifier.explain(e))
+        st.success("Running on the server. You can close this tab or turn off your "
+                   "laptop. The Excel will be emailed to "
+                   f"**{', '.join(notifier.recipients())}** when it's done. If no "
+                   "email arrives by the finish time below, open this page and check.")
     else:
-        st.write("Email is not set up. The owner can add EMAIL_FROM, "
-                 "EMAIL_APP_PASSWORD and EMAIL_TO to the app's secrets in Streamlit.")
+        st.info("Running on the server. You can close this tab or turn off your "
+                "laptop. Nobody is on the email list, so **come back to this page "
+                "today to download the Excel**.")
+    live_progress()
+    b1, b2 = st.columns(2)
+    b1.button("⏸ Pause", on_click=set_action, args=("pause",), width="stretch")
+    with b2:
+        download(finished=False)
+
+
+def last_run_notes():
+    last = en.run_status()
+    if last.get("file_name") != job["file_name"]:
+        return
+    show_reused(last)
+    if last.get("email"):
+        st.caption(f"💾 {last['email']}")
+    if last.get("email_error"):
+        st.warning(last["email_error"])
+    if last.get("sheet_saved"):
+        st.caption(f"📒 {last['sheet_saved']:,} new companies saved to the Google Sheet")
+    if last.get("sheet_error"):
+        st.warning("Not everything is in the Google Sheet yet: "
+                   f"{last['sheet_error']} Open Settings and press Sync now.")
+
+
+def stopped_section():
+    left, total = len(job["pending"]), job["to_check"]
+    if left == 0:
+        st.subheader("✅ Finished")
+    else:
+        st.subheader("⏸ Paused" if job["checked"] else "Ready to start")
+    st.caption(job["file_name"])
+    if left:
+        st.progress(min(1.0, job["checked"] / total) if total else 1.0)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Checked", f"{job['checked']:,} / {total:,}")
+    c2.metric("Coastal found", f"{len(job['coastal']):,}")
+    if left:
+        c3.metric("CINs left", f"{left:,}")
+    else:
+        c3.metric("No address", f"{len(job['review']):,}")
+
+    if left and limit:
+        countdown(limit)
+        if job.get("stopped"):
+            st.caption(f"Reason: {job['stopped']}")
+    elif left and en.was_interrupted():
+        st.warning("The app restarted during the run. The progress above was saved. "
+                   "Press Resume to continue.")
+    elif left and job.get("stopped"):
+        st.info(f"Paused: {job['stopped']}. Press Resume to continue.")
+    if left:
+        check = credit_check(job)
+        if check:
+            (st.caption if check[0] else st.warning)(check[1])
+    last_run_notes()
+
+    if left:
+        b1, b2 = st.columns(2)
+        label = ("▶ Try again now" if limit
+                 else "▶ Resume" if job["checked"] else "▶ Start")
+        b1.button(label, type="primary", on_click=set_action, args=("resume",),
+                  width="stretch")
+        with b2:
+            download(finished=False)
+        st.caption("Tip: keep the downloaded file. If the app ever forgets this "
+                   "progress, upload that file to continue.")
+    else:
+        excel_options()
+        download(finished=True)
+        if job["review"]:
+            st.button(f"🔁 Retry {len(job['review']):,} without an address",
+                      on_click=set_action, args=("retry",))
+
+
+# ---------------------------------------------------------------- optional sections
+def month_name(m):
+    try:
+        return datetime.strptime(m, "%Y-%m").strftime("%b %Y")
+    except ValueError:
+        return m or "Unknown"
+
+
+def coastal_table():
+    """Coastal companies of every month, newest month first."""
+    rows = sorted(en.coastal_rows(), key=lambda r: (r[7], r[1]))
+    rows.sort(key=lambda r: r[7], reverse=True)
+    return pd.DataFrame(
+        [[r[en.BOOKMARK] == "Yes", r[1], month_name(r[7]), r[3], r[11], r[5], r[6], r[12], r[13], r[0], r[2]]
+         for r in rows],
+        columns=["⭐", "Company", "Month", "District", "Industry", "Address", "PIN Code",
+                 "Email", "Website", "CIN", "Registered On"])
+
+
+def to_excel(df):
+    df = df.rename(columns={"⭐": "Bookmarked"})
+    df["Bookmarked"] = df["Bookmarked"].map({True: "Yes", False: ""})
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, sheet_name="Coastal companies", index=False)
+        ws = xw.book.worksheets[0]
+        for col in ws.columns:
+            width = max(len(str(c.value or "")) for c in col[:200])
+            ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
+        ws.freeze_panes = "A2"
+    return buf.getvalue()
+
+
+def save_bookmark(key, cins, start):
+    # A box ticked and then unticked is back at its start and no longer counts as
+    # an edit, so compare with how this person's table looked a moment ago. Only
+    # their own change is saved, never someone else's bookmarks.
+    edits = ss[key]["edited_rows"]
+    now = [bool(edits.get(i, {}).get("⭐", on)) for i, on in enumerate(start)]
+    changed = {cin: on for cin, on, was in zip(cins, now, ss.table_now) if on != was}
+    ss.table_now = now
+    if changed:
+        en.set_bookmarks(changed)
+
+
+def bookmark_table(view):
+    """The list, with a tick box to bookmark each company."""
+    cins = view["CIN"].tolist()
+    # The table keeps its place while boxes are ticked, and starts afresh when
+    # other companies are shown or the sheet was read again
+    marker = [en.sheet_info().get("read", 0), cins]
+    if ss.get("table_marker") != marker:
+        ss.table_marker = marker
+        ss.table_number = ss.get("table_number", 0) + 1
+        ss.table_start = view["⭐"].tolist()
+        ss.table_now = list(ss.table_start)
+    key = f"companies_{ss.table_number}"
+    st.data_editor(
+        view.assign(**{"⭐": ss.table_start}), key=key, hide_index=True,
+        width="stretch", on_change=save_bookmark,
+        args=(key, cins, ss.table_start),
+        disabled=[c for c in view.columns if c != "⭐"],
+        column_config={"⭐": st.column_config.CheckboxColumn(
+            "⭐", help="Tick to bookmark this company", width="small", pinned=True)})
+
+
+# While a file is being checked, this part redraws itself every few seconds, so
+# new coastal companies appear on their own
+@st.fragment(run_every=4 if running else None)
+def companies_section():
+    df = coastal_table()
+    st.subheader("Coastal companies, all months")
+    if df.empty:
+        st.caption("Nothing saved yet. Coastal companies appear here as they are found.")
+        return
+    view = df
+    if shown("list"):
+        find = st.text_input("Search", type="search", live=True, key="find",
+                             placeholder="Type a name, place, PIN code, email or CIN")
+        for box, column, every in zip(
+                st.columns(3), ("Month", "District", "Industry"),
+                ("All months", "All districts", "All industries")):
+            values = [v for v in df[column].unique() if v]
+            if column != "Month":
+                values.sort()
+            picked = box.multiselect(column, values, placeholder=every,
+                                     key=f"filter_{column}")
+            if picked:
+                view = view[view[column].isin(picked)]
+        if st.toggle("⭐ Bookmarked only", key="only_marked"):
+            view = view[view["⭐"]]
+        words = (find or "").lower().split()
+        if words:
+            text = view.drop(columns="⭐").astype(str).agg(" ".join, axis=1).str.lower()
+            view = view[[all(w in t for w in words) for t in text]]
+    if view.empty:
+        if ss.get("only_marked") and not df["⭐"].any():
+            st.info("No bookmarks yet. Turn off Bookmarked only, then tick the ⭐ box "
+                    "next to a company.")
+        else:
+            st.info("No companies match. Clear the search or filters to see all of "
+                    "them.")
+        return
+    if shown("chart"):
+        counts = view.groupby("District").size().reset_index(name="Companies")
+        st.bar_chart(counts, x="District", y="Companies", horizontal=True, x_label="",
+                     y_label="", color=THEMES[theme_name()]["primaryColor"],
+                     height=70 + 45 * len(counts))
+    if shown("list"):
+        st.caption(f"Showing {len(view):,} of {len(df):,} companies · "
+                   f"⭐ {int(df['⭐'].sum()):,} bookmarked")
+        bookmark_table(view)
+        st.download_button("⬇ Download this list", data=lambda: to_excel(view),
+                           file_name="Coastal_companies_list.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument"
+                                ".spreadsheetml.sheet")
+
+
+def months_section():
+    st.subheader("Files already checked")
+    if not store.is_configured():
+        st.caption("This needs the Google Sheet. See Settings.")
+        return
+    if not files_done:
+        st.caption("Nothing saved yet. Files appear here once they are checked.")
+        return
+
+    order = sorted(files_done.values(), key=lambda r: (r[1], r[0]), reverse=True)
+    st.dataframe(
+        [{"Month": month_name(r[1]),
+          "Status": "✅ Complete" if r[7] == "Complete" else "⏳ Not finished",
+          "Checked": f"{r[3]} of {r[2]}", "Coastal": r[4], "File": r[0],
+          "No address": r[5], "Last updated": r[8]} for r in order],
+        hide_index=True, width="stretch")
+
+
+with page:
+    if running and job:
+        with st.container(border=True):
+            running_section()
+    elif job:
+        with st.container(border=True):
+            stopped_section()
+        with st.expander("＋ Check another file"):
+            upload_section()
+    else:
+        with st.container(border=True):
+            upload_section()
+        st.caption("Continuing an unfinished file? Upload its latest results Excel, "
+                   "from your email or downloads.")
+    if shown("chart") or shown("list"):
+        companies_section()
+    if shown("months"):
+        months_section()
+
+
+# ---------------------------------------------------------------- settings
+def save_theme():
+    change_settings(theme=ss.theme_choice)
+
+
+def save_sections():
+    change_settings(sections=[k for k in SECTIONS if ss.get(f"section_{k}")])
+
+
+def add_email():
+    address = ss.new_email.strip()
+    current = notifier.recipients()
+    if not re.fullmatch(r"[^@\s,;<>\"]+@[^@\s,;<>\"]+\.[A-Za-z]{2,}", address):
+        ss.email_note = ("error", "That doesn't look like an email address.")
+    elif address.lower() in [a.lower() for a in current]:
+        ss.email_note = ("info", f"{address} is already on the list.")
+    elif len(current) >= 10:
+        ss.email_note = ("error", "The list can have up to 10 addresses.")
+    else:
+        change_settings(emails=current + [address])
+        ss.email_note = ("success", f"{address} was added.")
+        ss.new_email = ""
+
+
+def remove_email(address):
+    change_settings(emails=[a for a in notifier.recipients() if a != address])
+    ss.email_note = ("success", f"{address} was removed.")
+
+
+def email_settings():
+    st.subheader("Email")
+    if not notifier.sender_ready():
+        st.info("Email is not set up. The owner can add EMAIL_FROM and "
+                "EMAIL_APP_PASSWORD to the app's secrets in Streamlit.")
+        return
+    st.write("These people get the Excel when a file finishes or pauses, and a "
+             f"backup every {en.BACKUP_EVERY} companies.")
+    people = notifier.recipients()
+    for i, address in enumerate(people):
+        c1, c2 = st.columns([4, 1], vertical_alignment="center")
+        c1.markdown(f"✉️ `{address}`")
+        c2.button("Remove", key=f"remove_{i}", on_click=remove_email, args=(address,),
+                  width="stretch")
+    if not people:
+        st.warning("Nobody is on the list, so no emails are sent.")
+    c1, c2 = st.columns([4, 1], vertical_alignment="bottom")
+    c1.text_input("Add an email address", key="new_email",
+                  placeholder="name@example.com")
+    c2.button("Add", on_click=add_email, width="stretch")
+    note = ss.pop("email_note", None)
+    if note:
+        getattr(st, note[0])(note[1])
+    if people and st.button("Send a test email to everyone on the list"):
+        try:
+            notifier.send_test()
+            st.success("Sent. Check the inbox, and the spam folder too.")
+        except Exception as e:
+            st.error(notifier.explain(e))
+
+
+def sheet_settings():
+    st.subheader("Google Sheet")
+    if not store.is_configured():
+        st.info("Not set up. Without it, the app forgets checked companies and these "
+                "settings when it restarts. The owner can add SHEET_URL and "
+                "SHEET_KEY to the app's secrets in Streamlit.")
+        return
+    info = en.sheet_info()
+    st.write("Checked companies and these settings are saved in your Google Sheet, "
+             "so they are kept even if the app restarts.")
+    if info:
+        st.write(f"Companies in the sheet when last read: **{info.get('count', 0):,}**")
+    c1, c2 = st.columns(2)
+    c1.button("Sync now", on_click=set_action, args=("sync",), disabled=running,
+              help="Checks the connection and saves anything still waiting",
+              width="stretch")
+    if str(info.get("url", "")).startswith("https://docs.google.com/"):
+        c2.link_button("Open the Google Sheet ↗", info["url"], width="stretch")
+
+
+with settings_page:
+    st.caption("Changes save straight away and apply to everyone who uses this app.")
+    st.subheader("Colours")
+    ss.theme_choice = theme_name()
+    st.radio("Colours", list(THEMES), key="theme_choice", on_change=save_theme,
+             horizontal=True, label_visibility="collapsed")
+    st.subheader("Show on the main page")
+    st.caption("Uploading, progress and downloading are always shown.")
+    for key, (label, about) in SECTIONS.items():
+        ss[f"section_{key}"] = shown(key)
+        st.toggle(label, key=f"section_{key}", help=about, on_change=save_sections)
+    if running or not job or job["pending"]:
+        excel_options()  # shown next to the download button once finished
+    email_settings()
+    sheet_settings()
