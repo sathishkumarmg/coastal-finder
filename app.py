@@ -10,7 +10,15 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Coastal company finder", page_icon="🌊",
-                   layout="centered")
+                   layout="wide")
+# Use the width of the screen, but stay readable on very large ones
+st.html("""<style>
+[data-testid="stMainBlockContainer"] {max-width: 1850px; padding: 3.5rem 2.5rem 4rem;}
+[data-testid="stMetricValue"] {font-size: 1.6rem;}
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] {padding: 3.5rem 1rem 3rem;}
+}
+</style>""")
 
 # Secrets -> environment (the background run cannot read st.secrets)
 for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET",
@@ -24,6 +32,7 @@ for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET",
 
 import coastal_companies as cc  # noqa: E402
 import engine as en  # noqa: E402
+import guide  # noqa: E402
 import notifier  # noqa: E402
 import store  # noqa: E402
 
@@ -104,8 +113,16 @@ def password_ok():
     return False
 
 
-if not password_ok():
-    st.stop()
+def narrow():
+    """A centred column, for pages with only one thing on them."""
+    return st.columns([1, 2, 1])[1]
+
+
+if not st.session_state.get("authed"):
+    with narrow():
+        signed_in = password_ok()
+    if not signed_in:
+        st.stop()
 
 ss = st.session_state
 ss.setdefault("action", None)
@@ -627,7 +644,7 @@ def months_section():
         hide_index=True, width="stretch")
 
 
-with page:
+def file_section():
     if running and job:
         with st.container(border=True):
             running_section()
@@ -641,10 +658,25 @@ with page:
             upload_section()
         st.caption("Continuing an unfinished file? Upload its latest results Excel, "
                    "from your email or downloads.")
-    if shown("chart") or shown("list"):
-        companies_section()
-    if shown("months"):
-        months_section()
+
+
+with page:
+    companies_on = shown("chart") or shown("list")
+    if companies_on or shown("months"):
+        # The file on the left, what has been found on the right
+        left_side, right_side = st.columns([2, 3], gap="large")
+        with left_side:
+            file_section()
+            if shown("months") and companies_on:
+                months_section()
+        with right_side:
+            if companies_on:
+                companies_section()
+            else:
+                months_section()
+    else:
+        with narrow():
+            file_section()
 
 
 # ---------------------------------------------------------------- settings
@@ -745,18 +777,23 @@ def sheet_settings():
 
 
 with settings_page:
-    st.caption("Changes save straight away and apply to everyone who uses this app.")
-    st.subheader("Colours")
-    ss.theme_choice = theme_name()
-    st.radio("Colours", list(THEMES), key="theme_choice", on_change=save_theme,
-             horizontal=True, label_visibility="collapsed")
-    st.subheader("Show on the main page")
-    st.caption("Uploading, progress and downloading are always shown.")
-    for key, (label, about) in SECTIONS.items():
-        ss[f"section_{key}"] = shown(key)
-        st.toggle(label, key=f"section_{key}", help=about, on_change=save_sections)
-    if running or not job or job["pending"]:
-        excel_options()  # shown next to the download button once finished
-    credit_settings()
-    email_settings()
-    sheet_settings()
+    left_side, right_side = st.columns(2, gap="large")
+    with left_side:
+        guide.show()
+        st.subheader("Colours")
+        ss.theme_choice = theme_name()
+        st.radio("Colours", list(THEMES), key="theme_choice", on_change=save_theme,
+                 horizontal=True, label_visibility="collapsed")
+        st.subheader("Show on the main page")
+        st.caption("Uploading, progress and downloading are always shown.")
+        for key, (label, about) in SECTIONS.items():
+            ss[f"section_{key}"] = shown(key)
+            st.toggle(label, key=f"section_{key}", help=about, on_change=save_sections)
+        if running or not job or job["pending"]:
+            excel_options()  # shown next to the download button once finished
+    with right_side:
+        credit_settings()
+        email_settings()
+        sheet_settings()
+        st.caption("Changes on this page save straight away and apply to everyone who "
+                   "uses the app.")
