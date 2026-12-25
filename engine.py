@@ -783,9 +783,16 @@ def lookups_needed(job):
 
 
 # ---------------------------------------------------------------- output
+def _no_blank_column(df):
+    """Some MCA files have an empty column without a name, read as "nan"."""
+    blank = [c for c in df.columns if str(c).strip().lower() in ("nan", "")
+             and df[c].replace("", None).isna().all()]
+    return df.drop(columns=blank)
+
+
 def _table(rows, hidden):
     """Rows as a table: MCA's own columns first, then ours, without hidden ones."""
-    df = pd.DataFrame(rows)
+    df = _no_blank_column(pd.DataFrame(rows))
     ours = [c for c in ADDED_COLS if c in df.columns]
     df = df[[c for c in df.columns if c not in ours]
             + [c for c in ours if c not in hidden]]
@@ -806,7 +813,7 @@ def job_excel(job) -> bytes:
         _table(job["review"], hidden).to_excel(xw, sheet_name="Needs Manual Check", index=False)
         _table(job.get("rejected", []), hidden).to_excel(xw, sheet_name="Not Coastal", index=False)
         if pending:
-            pd.DataFrame(pending).to_excel(xw, sheet_name="Not Checked Yet", index=False)
+            _no_blank_column(pd.DataFrame(pending)).to_excel(xw, sheet_name="Not Checked Yet", index=False)
         pd.DataFrame([
             [SUM_TOTAL, job["total"]],
             [SUM_KA, job["to_check"]],
