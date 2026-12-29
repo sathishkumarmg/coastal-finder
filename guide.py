@@ -57,24 +57,39 @@ COST = """
 RESULTS = """
 | Sheet in the Excel | What it has |
 |---|---|
+| **Summary** | How many companies and highlighted industries each sheet has, and the totals |
+| **Coastal and Coorg** | Dakshina Kannada, Udupi, Uttara Kannada and Coorg |
+| **Belagavi and Dharwad** | These two districts |
+| **Mysore Mandya and nearby** | Mysore, Mandya, Ramanagara and Chamarajanagar |
+| **Shimoga and Davanagere** | These two districts |
+| **Hassan and Tumkur** | These two districts |
 | **Coastal Karnataka** | Companies in Dakshina Kannada, Udupi and Uttara Kannada |
 | **Needs Manual Check** | No address was found. Press **Retry**, or look them up on the MCA website |
 | **Not Coastal** | Karnataka companies outside the three districts |
 | **Not Checked Yet** | Only in unfinished files: what is still left |
-| **Summary** | The totals |
 
-- A district marked **(check)** means the address is unclear, for example a coastal
+- After the Summary come the five **district sheets**, for daily use. The app needs the
+  other sheets to continue a file, so don't delete them from a file you want to
+  upload again.
+- **For a month you already checked:** upload its original MCA file or its results
+  Excel again. Companies saved in the Google Sheet are not paid for twice.
+- A district marked **(check)** means the address is unclear, for example a district
   name with a PIN code from somewhere else. Look at it before using it.
 - **Industry** is the broad type the company registered under. It may differ from
   what it really does.
-- **Email** and **Website** are often empty for new companies.
+- **Coloured rows** are the highlighted industries. They come first in the list and
+  the Excel. Choose them under **Highlighted industries** on this page.
+- **Email** and **Website** are empty for most new companies: our source rarely has
+  them.
 - Addresses come from a copy of the MCA register, not from MCA itself. Check
   important ones on the MCA website.
 - **LLPs are not checked**, so coastal LLPs are not in the results.
 
 **Searching and bookmarks:** switch on "Company list" under **Show on the main
-page**. It covers the coastal companies of every month. Tick the ⭐ box to bookmark a
-company. Bookmarks are shared by everyone who uses the app.
+page**. It has the same companies as the five district sheets, for every month.
+Filter it by month, group, district or industry. **Download this list** gives an
+Excel with the same sheets. Tick the ⭐ box to bookmark a company. Bookmarks are
+shared by everyone who uses the app.
 """
 
 PROBLEMS = """
