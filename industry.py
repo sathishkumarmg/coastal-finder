@@ -55,3 +55,25 @@ NIC_2008 = {
 def industry(cin):
     m = re.match(r"[LU](\d{2})\d{3}[A-Z]{2}\d{4}", str(cin).strip().upper())
     return NIC_2008.get(m[1], "") if m else ""
+
+
+# ---------------------------------------------------------------- highlighting
+MANUFACTURING = "Manufacturing (all types)"
+_MANUFACTURING = {name for code, name in NIC_2008.items() if "10" <= code <= "33"}
+CHOICES = [MANUFACTURING] + sorted(NIC_2008.values())
+DEFAULT_HIGHLIGHT = ["IT and software services", "Education", MANUFACTURING]
+
+# (marker, colour for light backgrounds and Excel, colour for the dark theme)
+COLOURS = [("🟦", "D6E6FA", "1D4468"), ("🟩", "D8F0DC", "1F5235"),
+           ("🟧", "FCE3C8", "6B4318"), ("🟪", "E9DCF7", "4B3269"),
+           ("🟨", "FBF1BF", "5E541A"), ("🟥", "F9D9D9", "6A2C2C")]
+
+
+def rank(name, chosen):
+    """Place of this industry among the highlighted ones, or None. An industry
+    picked by itself wins over "Manufacturing (all types)"."""
+    if name in chosen:
+        return chosen.index(name)
+    if name in _MANUFACTURING and MANUFACTURING in chosen:
+        return chosen.index(MANUFACTURING)
+    return None
