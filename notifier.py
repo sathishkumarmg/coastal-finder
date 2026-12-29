@@ -67,7 +67,7 @@ def send_test():
           "Email is set up correctly. Results will be sent to this address.")
 
 
-def send_results(kind, job, excel):
+def send_results(kind, job, excel, districts=()):
     """kind: "Finished", "Paused" or "Backup"."""
     base = re.sub(r"[\r\n]+", " ", os.path.splitext(job["file_name"])[0])
     left = len(job["pending"])
@@ -75,6 +75,9 @@ def send_results(kind, job, excel):
              f"Checked: {job['checked']:,} of {job['to_check']:,}",
              f"Coastal companies found: {len(job['coastal']):,}",
              f"Needs a manual check (no address): {len(job['review']):,}", ""]
+    if districts:
+        lines += ["District sheets in the Excel:"]
+        lines += [f"  {name}: {len(rows):,}" for name, rows in districts] + [""]
     again = "upload the attached Excel in the app"
     if kind == "Finished":
         lines.append("All companies are checked. The final Excel is attached.")
