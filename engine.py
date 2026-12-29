@@ -13,9 +13,11 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 
 import coastal_companies as cc
+import groups
 import notifier
 import store
-from industry import industry
+from openpyxl.styles import Alignment, Font, PatternFill
+from industry import CHOICES, COLOURS, DEFAULT_HIGHLIGHT, industry, rank
 from coastal_companies import CIN_RE, LLPIN_RE, classify, find_col, load_rows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -108,8 +110,7 @@ def _remember(cache, cid, rec, address, url, file_name, details=None):
         cid, name, date, district or "", coastal, address, pin, _month(date),
         file_name, url, datetime.now(IST).strftime("%Y-%m-%d"),
         industry(cid), email, website]}
-    if coastal != "No":
-        _add_coastal([cache[cid]["row"]])
+    _add_listed([cache[cid]["row"]])
 
 
 _coastal_lock = threading.Lock()
@@ -117,19 +118,24 @@ _send_lock = threading.Lock()
 BOOKMARK = 14           # position of "Bookmarked" in a coastal row
 
 
-def coastal_rows():
-    """Every coastal company known, from all months. Each row has the columns of
-    the sheet's Companies tab."""
+def listed_rows():
+    """Every company on the app's list, from all months: those in the districts of
+    groups.py, the same as the Excel's district sheets. Each row has the columns of
+    the sheet's Companies tab, with the district always filled in."""
     return list(_read_json(COASTAL_PATH, {}).values())
 
 
-def _add_coastal(rows, start_again=False):
+def _add_listed(rows, start_again=False):
+    """Put rows on the list. Those outside the districts of groups.py are skipped."""
     with _coastal_lock:
         old = _read_json(COASTAL_PATH, {})
         known = {} if start_again else old
         marks = _read_json(MARKS_PATH, {})
         for r in rows:
             r = (list(r) + [""] * (BOOKMARK + 1))[:BOOKMARK + 1]
+            r[3] = groups.district_of(r[5], r[6], r[3])
+            if not r[3]:
+                continue
             # A bookmark the sheet doesn't have yet wins over what it sent
             r[BOOKMARK] = marks.get(r[0], r[BOOKMARK])
             known[r[0]] = r
@@ -201,6 +207,32 @@ def _send_settings():
 notifier.saved_recipients = lambda: settings().get("emails")
 
 
+def highlighted():
+    """Industries to show in colour at the top, in the order they were picked."""
+    chosen = settings().get("highlight")
+    if chosen is None:
+        chosen = DEFAULT_HIGHLIGHT
+    return [c for c in chosen if c in CHOICES][:len(COLOURS)]
+
+
+def highlight_first(items, name_of):
+    """(items with highlighted industries first, the rank of each). Within a
+    group the order stays as it was."""
+    chosen = highlighted()
+    ranked = [(rank(name_of(x), chosen), x) for x in items]
+    ranked.sort(key=lambda p: len(chosen) if p[0] is None else p[0])
+    return [x for _, x in ranked], [r for r, _ in ranked]
+
+
+def paint_rows(ws, ranks):
+    """Colour the rows of an Excel sheet; ranks[0] belongs to row 2."""
+    for row, r in enumerate(ranks, start=2):
+        if r is not None:
+            fill = PatternFill("solid", fgColor=COLOURS[r][1])
+            for cell in ws[row]:
+                cell.fill = fill
+
+
 def hidden_cols():
     """Optional columns the user has switched off for the Excel."""
     return [c for c in settings().get("hidden", []) if c in OPTIONAL_COLS]
@@ -259,9 +291,14 @@ def pull_sheet():
             pass  # still marked as unsent, so it is tried again next time
     elif isinstance(saved, dict):
         _write_json(SETTINGS_PATH, saved)
-    cache = load_cache()
+    cache, others = load_cache(), []
+    coastal = {r[0] for r in sheet["coastal"]}
     for cid, address, link, *more in rows:
-        email, website = (more + ["", ""])[:2]
+        email, website, name, date, mark = (more + [""] * 5)[:5]
+        if name and cid not in coastal:
+            others.append([cid, name, date, "", "No", address, classify(address)[1],
+                           _month(date), "", link, "", industry(cid), email,
+                           website, mark])
         entry = cache.get(cid, {})
         if entry.get("status") == "ok":
             entry.pop("row", None)      # already in the sheet
@@ -270,10 +307,10 @@ def pull_sheet():
                           "email": email, "website": website}
     save_cache(cache)
     # The sheet decides what is listed, plus anything not sent to it yet
-    waiting = [e["row"] for e in cache.values()
-               if e.get("row") and e["row"][4] != "No"]
-    _add_coastal(sheet["coastal"] + waiting, start_again=True)
+    waiting = [e["row"] for e in cache.values() if e.get("row")]
+    _add_listed(sheet["coastal"] + others + waiting, start_again=True)
     _write_json(SHEET_INFO_PATH, {"read": time.time(), "url": url, "count": len(rows), "files": files,
+                                  "old_script": bool(rows) and len(rows[0]) < 8,
                                   "pid": os.getpid()})
     return len(rows)
 
@@ -709,7 +746,8 @@ def _background(job, status):
             return
         write(force=True)
         try:
-            notifier.send_results(kind, job, job_excel(job))
+            notifier.send_results(kind, job, job_excel(job),
+                                  district_groups(job))
             now = datetime.now(IST).strftime("%I:%M %p")
             status.update(email=f"{kind} email sent at {now}", email_error="")
         except Exception as e:
@@ -799,6 +837,45 @@ def _table(rows, hidden):
     return df
 
 
+def district_groups(job):
+    """[(sheet name, rows)] for the district sheets, from everything checked so far."""
+    chosen = highlighted()
+    return groups.group_rows(job["coastal"] + job.get("rejected", []), _ids,
+                             lambda cin: rank(industry(cin), chosen))
+
+
+def summary_sheets(job):
+    """[(sheet name, CINs on it)] for the Summary, in the order of the sheets."""
+    sheets = [(name, [row["CIN"] for row in rows])
+              for name, rows in district_groups(job)]
+    sheets += [(name, [_ids(row)[0] for row in rows]) for name, rows in (
+        ("Coastal Karnataka", job["coastal"]),
+        ("Needs Manual Check", job["review"]),
+        ("Not Coastal", job.get("rejected", [])))]
+    if job["pending"]:
+        sheets.append(("Not Checked Yet", [p[0] for p in job["pending"]]))
+    return sheets
+
+
+def industry_counts(cins):
+    """How many of these companies are in each highlighted industry."""
+    chosen = highlighted()
+    ranks = [rank(industry(c), chosen) for c in cins]
+    return [ranks.count(i) for i in range(len(chosen))]
+
+
+def repeat_note():
+    n = len(groups.GROUPS)
+    return f"Lines 1 to {n} repeat companies from lines {n + 1} and {n + 3}"
+
+
+def without_address_kept(job):
+    """Companies checked by an early version of the app, which did not keep the
+    address when it was not coastal. They can't be put on a district sheet."""
+    return max(0, job["checked"] - len(job["coastal"]) - len(job["review"])
+               - len(job.get("rejected", [])))
+
+
 def job_excel(job) -> bytes:
     hidden = hidden_cols()
     pending = []
@@ -806,26 +883,64 @@ def job_excel(job) -> bytes:
         out = dict(rec)
         out["Lookup Status"] = "not checked yet"
         pending.append(out)
+    coastal, ranks = highlight_first(job["coastal"],
+                                     lambda r: industry(_ids(r)[0]))
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        _table(job["coastal"] or [{"Registered Address": None}], hidden).iloc[
+        districts = district_groups(job)
+        groups.write_sheets(xw.book, districts, hidden,
+                            [c[1] for c in COLOURS])
+        _table(coastal or [{"Registered Address": None}], hidden).iloc[
             : len(job["coastal"])].to_excel(xw, sheet_name="Coastal Karnataka", index=False)
         _table(job["review"], hidden).to_excel(xw, sheet_name="Needs Manual Check", index=False)
         _table(job.get("rejected", []), hidden).to_excel(xw, sheet_name="Not Coastal", index=False)
         if pending:
             _no_blank_column(pd.DataFrame(pending)).to_excel(xw, sheet_name="Not Checked Yet", index=False)
-        pd.DataFrame([
+        # What is on each sheet, then the totals. create_job reads the totals by
+        # their names when a results file is uploaded again
+        sheets = summary_sheets(job)
+        table = [[f"{i}. {name}", len(cins)] for i, (name, cins) in enumerate(sheets, 1)]
+        table += [
+            [repeat_note(), None],
+            [None, None],
+            ["Totals", "Count"],
             [SUM_TOTAL, job["total"]],
             [SUM_KA, job["to_check"]],
             [SUM_CHECKED, job["checked"]],
             [SUM_COASTAL, len(job["coastal"])],
             [SUM_REJECTED, len(job.get("rejected", []))],
             [SUM_REVIEW, len(job["review"])],
-            [SUM_PENDING, len(pending)],
-        ], columns=["Item", "Count"]).to_excel(xw, sheet_name="Summary", index=False)
-        for ws in xw.book.worksheets:
+            [SUM_PENDING, len(pending)]]
+        pd.DataFrame(table, columns=["Sheets", "Companies"]).to_excel(
+            xw, sheet_name="Summary", index=False)
+        paint_rows(xw.book["Coastal Karnataka"], ranks)
+        ws = xw.book["Summary"]
+        chosen = highlighted()
+        # Beside each sheet: how many companies of each highlighted industry it has
+        counts = [industry_counts(cins) for _, cins in sheets]
+        for i, name in enumerate(chosen):
+            column, fill = 4 + i, PatternFill("solid", fgColor=COLOURS[i][1])
+            head = ws.cell(1, column, name)
+            head.font, head.fill = Font(name="Calibri", size=11, bold=True), fill
+            for line, found in enumerate(counts, start=2):
+                cell = ws.cell(line, column, found[i])
+                cell.fill, cell.number_format = fill, "#,##0"
+        for row in ws.iter_rows(max_col=2):
+            if row[1].value in ("Companies", "Count"):
+                for cell in row:
+                    cell.font = Font(name="Calibri", size=11, bold=True)
+                    cell.alignment = Alignment(horizontal="left" if cell is row[0] else "right")
+            elif row[1].value is not None:
+                row[1].number_format = "#,##0"
+        for ws in xw.book.worksheets[len(groups.GROUPS):]:
             for col in ws.columns:
                 width = max(len(str(c.value or "")) for c in col[:200])
                 ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
             ws.freeze_panes = "A2"
+        # The Summary comes first and is the sheet that opens
+        book = xw.book
+        book.move_sheet("Summary", -book.sheetnames.index("Summary"))
+        book.active = 0
+        for ws in book.worksheets:
+            ws.sheet_view.tabSelected = ws.title == "Summary"
     return buf.getvalue()
