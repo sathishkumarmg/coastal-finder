@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import altair as alt
 import pandas as pd
 import streamlit as st
+from openpyxl import Workbook
 
 st.set_page_config(page_title="Coastal company finder", page_icon="🌊",
                    layout="wide")
@@ -32,7 +33,9 @@ for key in ("APIFY_TOKEN", "INFYNER_API_KEY", "LIMIT_RESET",
 
 import coastal_companies as cc  # noqa: E402
 import engine as en  # noqa: E402
+import groups  # noqa: E402
 import guide  # noqa: E402
+import industry as ind  # noqa: E402
 import notifier  # noqa: E402
 import store  # noqa: E402
 
@@ -58,9 +61,9 @@ THEMES = {
 # Optional parts of the page: all off until switched on in Settings
 SECTIONS = {
     "months": ("Files already checked", "Which months and files are done"),
-    "chart": ("Coastal companies by district", "A chart that follows the search and filters"),
+    "chart": ("Companies by district", "A chart that follows the search and filters"),
     "list": ("Company list with search and filters",
-             "The coastal companies of every month, with live search"),
+             "The companies of every month and all 5 district groups"),
 }
 
 
@@ -254,9 +257,8 @@ def excel_options():
     for box, (col, label) in zip(st.columns(3), labels.items()):
         ss[f"show_{col}"] = col not in hidden
         box.checkbox(label, key=f"show_{col}", on_change=save_options)
-    st.caption("No extra cost. Very new companies often have no email or website "
-               "yet. Companies checked before this option was added show only the "
-               "industry.")
+    st.caption("No extra cost. Our source rarely has an email or website for new "
+               "companies, so those columns are mostly empty.")
 
 
 def read_sheet(job=None):
@@ -354,15 +356,18 @@ emails = notifier.is_configured()
 files_done = {r[0]: r for r in en.sheet_info().get("files") or [] if len(r) >= 9}
 
 st.title("Coastal company finder")
-st.caption("New companies in Dakshina Kannada, Udupi and Uttara Kannada, "
-           "with their addresses")
+st.caption(f"New companies in {len(groups.DISTRICTS)} districts of Karnataka, in "
+           f"{len(groups.GROUPS)} groups, with their addresses")
 
-if ss.flash:
-    kind, msg = ss.flash
-    getattr(st, kind)(msg)
-    ss.flash = None
-if sheet_problem:
-    st.warning(sheet_problem)
+# Always on the page, even when empty: otherwise the tabs below would move and jump
+# back to the first one whenever a message goes away
+with st.container():
+    if ss.flash:
+        kind, msg = ss.flash
+        getattr(st, kind)(msg)
+        ss.flash = None
+    if sheet_problem:
+        st.warning(sheet_problem)
 
 page, settings_page = st.tabs(["🔎 Check a file", "⚙️ Settings"])
 
@@ -385,8 +390,9 @@ def upload_section():
         seen = files_done.get(en.base_name(up.name))
         if seen and seen[7] == "Complete":
             st.info(f"This file was already checked ({seen[4]} coastal, "
-                    f"{seen[8]}). You don't need to check it again. If you do, "
-                    "companies saved in the sheet are reused.")
+                    f"{seen[8]}). To get its Excel again with the district "
+                    "sheets, press the button below. Companies saved in the "
+                    "Google Sheet are reused at no cost.")
         elif seen and "_Coastal_Karnataka" not in up.name:
             st.warning(f"This file was already started: {seen[3]} of {seen[2]} "
                        "checked. To continue, it's safest to upload its latest "
@@ -438,6 +444,37 @@ def running_section():
         download(finished=False)
 
 
+def summary_section():
+    """The same table as at the top of the Excel's Summary sheet."""
+    chosen = en.highlighted()
+    table = pd.DataFrame(
+        [[f"{i}. {name}", len(cins)] + en.industry_counts(cins)
+         for i, (name, cins) in enumerate(en.summary_sheets(job), start=1)],
+        columns=["Sheet", "Companies"] + chosen)
+    column = 2 if THEMES[theme_name()]["base"] == "dark" else 1
+    style = table.style.format("{:,}", subset=["Companies"] + chosen)
+    for i, name in enumerate(chosen):
+        style = style.set_properties(subset=[name], **{
+            "background-color": f"#{ind.COLOURS[i][column]}"})
+    st.markdown("**Summary**")
+    # Short headings, so that all columns fit beside the company list
+    widths = {"Sheet": st.column_config.Column(width=190),
+              "Companies": st.column_config.Column(width=80)}
+    for name in chosen:
+        short = name.split(" and ")[0].replace(" (all types)", "")
+        widths[name] = st.column_config.Column(short, width=90, help=name)
+    st.dataframe(style, hide_index=True, width="stretch", column_config=widths,
+                 height=35 * (len(table) + 1) + 3)
+    st.caption(en.repeat_note() + ".")
+    lost = en.without_address_kept(job)
+    if lost:
+        st.warning(f"{lost:,} companies in this file were checked by an early version "
+                   "of the app, which kept only coastal addresses. They are missing "
+                   "from the district sheets. To add them, upload the original MCA "
+                   "file. The app shows the cost before it starts if there may not "
+                   "be enough credit.")
+
+
 def last_run_notes():
     last = en.run_status()
     if last.get("file_name") != job["file_name"]:
@@ -485,6 +522,8 @@ def stopped_section():
         if check:
             (st.caption if check[0] else st.warning)(check[1])
     last_run_notes()
+    if job["checked"]:
+        summary_section()
 
     if left:
         b1, b2 = st.columns(2)
@@ -512,28 +551,38 @@ def month_name(m):
         return m or "Unknown"
 
 
-def coastal_table():
-    """Coastal companies of every month, newest month first."""
-    rows = sorted(en.coastal_rows(), key=lambda r: (r[7], r[1]))
+def company_table():
+    """The companies of every month: highlighted industries first, then the newest
+    month first."""
+    rows = sorted(en.listed_rows(), key=lambda r: (r[7], r[1]))
     rows.sort(key=lambda r: r[7], reverse=True)
+    rows, _ = en.highlight_first(rows, lambda r: r[11])
     return pd.DataFrame(
-        [[r[en.BOOKMARK] == "Yes", r[1], month_name(r[7]), r[3], r[11], r[5], r[6], r[12], r[13], r[0], r[2]]
+        [[r[en.BOOKMARK] == "Yes", r[1], month_name(r[7]),
+          groups.GROUP_OF.get(groups.base(r[3]), ""), r[3], r[11], r[5], r[6], r[12], r[13], r[0], r[2]]
          for r in rows],
-        columns=["⭐", "Company", "Month", "District", "Industry", "Address", "PIN Code",
-                 "Email", "Website", "CIN", "Registered On"])
+        columns=["⭐", "Company", "Month", "Group", "District", "Industry", "Address",
+                 "PIN Code", "Email", "Website", "CIN", "Registered On"])
 
 
 def to_excel(df):
-    df = df.rename(columns={"⭐": "Bookmarked"})
+    """The list as an Excel with the same district sheets as the results Excel."""
+    df = df.rename(columns={"⭐": "Bookmarked", "Company": "Company Name",
+                            "Address": "Registered Address", "Email": "Company Email",
+                            "Website": "Company Website"})
     df["Bookmarked"] = df["Bookmarked"].map({True: "Yes", False: ""})
+    chosen, extra = en.highlighted(), ["Month", "Bookmarked"]
+    sheets = groups.group_rows(
+        df.to_dict("records"),
+        lambda r: (r["CIN"], r["Company Name"], r["Registered On"]),
+        lambda cin: ind.rank(ind.industry(cin), chosen), extra)
+    book = Workbook()
+    book.remove(book.active)
+    groups.write_sheets(book, [s for s in sheets if s[1]],
+                        en.hidden_cols() + ["Class"],   # not kept in the list
+                        [c[1] for c in ind.COLOURS], extra)
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        df.to_excel(xw, sheet_name="Coastal companies", index=False)
-        ws = xw.book.worksheets[0]
-        for col in ws.columns:
-            width = max(len(str(c.value or "")) for c in col[:200])
-            ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
-        ws.freeze_panes = "A2"
+    book.save(buf)
     return buf.getvalue()
 
 
@@ -549,6 +598,18 @@ def save_bookmark(key, cins, start):
         en.set_bookmarks(changed)
 
 
+def coloured(view):
+    """The table with a background colour on the rows of highlighted industries."""
+    chosen = en.highlighted()
+    column = 2 if THEMES[theme_name()]["base"] == "dark" else 1
+
+    def paint(row):
+        r = ind.rank(row["Industry"], chosen)
+        style = "" if r is None else f"background-color: #{ind.COLOURS[r][column]}"
+        return [style] * len(row)
+    return view.style.apply(paint, axis=1)
+
+
 def bookmark_table(view):
     """The list, with a tick box to bookmark each company."""
     cins = view["CIN"].tolist()
@@ -562,7 +623,7 @@ def bookmark_table(view):
         ss.table_now = list(ss.table_start)
     key = f"companies_{ss.table_number}"
     st.data_editor(
-        view.assign(**{"⭐": ss.table_start}), key=key, hide_index=True,
+        coloured(view.assign(**{"⭐": ss.table_start})), key=key, hide_index=True,
         width="stretch", on_change=save_bookmark,
         args=(key, cins, ss.table_start),
         disabled=[c for c in view.columns if c != "⭐"],
@@ -574,20 +635,31 @@ def bookmark_table(view):
 # new coastal companies appear on their own
 @st.fragment(run_every=4 if running else None)
 def companies_section():
-    df = coastal_table()
-    st.subheader("Coastal companies, all months")
+    df = company_table()
+    st.subheader("Companies, all months")
     if df.empty:
-        st.caption("Nothing saved yet. Coastal companies appear here as they are found.")
+        st.caption("Nothing saved yet. Companies appear here as they are found.")
         return
+    if en.sheet_info().get("old_script"):
+        st.warning("Only coastal companies can be listed for now. To see the other "
+                   "districts, put the new google_sheet_script.js in the Google Sheet "
+                   "and deploy a new version.")
     view = df
     if shown("list"):
         find = st.text_input("Search", type="search", live=True, key="find",
                              placeholder="Type a name, place, PIN code, email or CIN")
+        first, second = st.columns(2), st.columns(2)
         for box, column, every in zip(
-                st.columns(3), ("Month", "District", "Industry"),
-                ("All months", "All districts", "All industries")):
-            values = [v for v in df[column].unique() if v]
-            if column != "Month":
+                first + second, ("Month", "Group", "District", "Industry"),
+                ("All months", "All groups", "All districts", "All industries")):
+            # Only districts of the chosen groups are offered
+            source = view if column == "District" else df
+            values = [v for v in source[column].unique() if v]
+            if column == "Group":
+                values.sort(key=[name for name, _ in groups.GROUPS].index)
+            elif column == "District":
+                values.sort(key=lambda v: (groups.DISTRICTS.index(groups.base(v)), v))
+            elif column == "Industry":
                 values.sort()
             picked = box.multiselect(column, values, placeholder=every,
                                      key=f"filter_{column}")
@@ -608,20 +680,24 @@ def companies_section():
                     "them.")
         return
     if shown("chart"):
-        counts = view.groupby("District").size().reset_index(name="Companies")
+        counts = view.groupby(view["District"].map(groups.base)).size().reset_index(name="Companies")
         bars = alt.Chart(counts).mark_bar(
             color=THEMES[theme_name()]["primaryColor"]).encode(
             x=alt.X("Companies:Q", title=None, scale=alt.Scale(domainMin=0),
                     axis=alt.Axis(tickMinStep=1, format="d")),
-            y=alt.Y("District:N", title=None),
+            y=alt.Y("District:N", title=None, sort=groups.DISTRICTS),
             tooltip=["District", "Companies"])
-        st.altair_chart(bars.properties(height=40 + 45 * len(counts)), width="stretch")
+        st.altair_chart(bars.properties(height=40 + (45 if len(counts) < 5 else 26) * len(counts)), width="stretch")
     if shown("list"):
         st.caption(f"Showing {len(view):,} of {len(df):,} companies · "
                    f"⭐ {int(df['⭐'].sum()):,} bookmarked")
+        legend = [f"{ind.COLOURS[i][0]} {name}"
+                  for i, name in enumerate(en.highlighted())]
+        if legend:
+            st.caption("At the top: " + " · ".join(legend))
         bookmark_table(view)
         st.download_button("⬇ Download this list", data=lambda: to_excel(view),
-                           file_name="Coastal_companies_list.xlsx",
+                           file_name="Companies_list.xlsx",
                            mime="application/vnd.openxmlformats-officedocument"
                                 ".spreadsheetml.sheet")
 
@@ -686,6 +762,10 @@ def save_theme():
 
 def save_sections():
     change_settings(sections=[k for k in SECTIONS if ss.get(f"section_{k}")])
+
+
+def save_highlight():
+    change_settings(highlight=list(ss.highlight_choice))
 
 
 def add_email():
@@ -789,6 +869,14 @@ with settings_page:
         for key, (label, about) in SECTIONS.items():
             ss[f"section_{key}"] = shown(key)
             st.toggle(label, key=f"section_{key}", help=about, on_change=save_sections)
+        st.subheader("Highlighted industries")
+        st.caption("Shown in colour at the top of the company list and the Excel, in "
+                   "the order you pick them.")
+        ss.highlight_choice = en.highlighted()
+        st.multiselect("Highlighted industries", ind.CHOICES, key="highlight_choice",
+                       max_selections=len(ind.COLOURS), on_change=save_highlight,
+                       placeholder="No industries highlighted",
+                       label_visibility="collapsed")
         if running or not job or job["pending"]:
             excel_options()  # shown next to the download button once finished
     with right_side:
