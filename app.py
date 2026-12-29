@@ -444,6 +444,23 @@ def running_section():
         download(finished=False)
 
 
+def email_button():
+    """Send the finished Excel again. A file that was already complete when it was
+    uploaded starts no run, so no email goes out by itself."""
+    if not emails:
+        return
+    people = notifier.recipients()
+    if st.button("✉️ Email this Excel", width="stretch",
+                 help="Sends it to: " + ", ".join(people)):
+        try:
+            with st.spinner("Sending the email..."):
+                notifier.send_results("Finished", job, en.job_excel(job),
+                                      en.district_groups(job))
+            st.success(f"Sent to {', '.join(people)}.")
+        except Exception as e:
+            st.error(notifier.explain(e))
+
+
 def summary_section():
     """The same table as at the top of the Excel's Summary sheet."""
     chosen = en.highlighted()
@@ -538,6 +555,7 @@ def stopped_section():
     else:
         excel_options()
         download(finished=True)
+        email_button()
         if job["review"]:
             st.button(f"🔁 Retry {len(job['review']):,} without an address",
                       on_click=set_action, args=("retry",))
