@@ -56,8 +56,8 @@ def _call(action, **data):
 
 
 def load():
-    """Everything in the sheet: "rows" ([CIN, address, lookup URL, email, website]
-    for each company), "coastal" (full rows), "files", "settings" and "url"."""
+    """Everything in the sheet: "rows" ([CIN, address, lookup URL, email, website,
+    name, registration date, bookmarked] for each company), "coastal" (full rows), "files", "settings" and "url"."""
     j = _call("load")
     if "coastal" not in j:
         raise SheetError(OLD_SCRIPT)
